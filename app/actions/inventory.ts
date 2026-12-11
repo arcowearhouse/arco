@@ -699,6 +699,241 @@ export async function createOpeningStock(input: {
   }
 }
 
+// ---------------- Opening stock list / edit / delete ----------------
+/** Current balance of one (godown, product, owner) pool: ledger
+ * movements plus the pool's opening quantity. */
+async function poolBalanceKg(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  godownId: string,
+  productId: string,
+  partyId: string | null,
+): Promise<number> {
+  let ledgerQuery = supabase
+    .from("stock_ledger")
+    .select("inward_qty, outward_qty")
+    .eq("godown_id", godownId)
+    .eq("product_id", productId);
+  ledgerQuery = partyId ? ledgerQuery.eq("party_id", partyId) : ledgerQuery.is("party_id", null);
+  const { data: ledger } = await ledgerQuery;
+  let balance = 0;
+  for (const row of (ledger ?? []) as { inward_qty: number; outward_qty: number }[]) {
+    balance = roundWeight(balance + (Number(row.inward_qty) || 0) - (Number(row.outward_qty) || 0));
+  }
+  let openingQuery = supabase
+    .from("opening_balances")
+    .select("quantity")
+    .eq("balance_kind", "stock")
+    .eq("godown_id", godownId)
+    .eq("product_id", productId);
+  openingQuery = partyId ? openingQuery.eq("party_id", partyId) : openingQuery.is("party_id", null);
+  const { data: openings } = await openingQuery;
+  for (const row of (openings ?? []) as { quantity: number }[]) {
+    balance = roundWeight(balance + (Number(row.quantity) || 0));
+  }
+  return balance;
+}
+
+export async function listOpeningStocks(): Promise<ActionResult> {
+  try {
+    const supabase = await createClient();
+    const gate = await requireSignedIn(supabase);
+    if (!gate.ok) return fail(gate.error);
+    const { data, error } = await supabase
+      .from("opening_balances")
+      .select("*")
+      .eq("balance_kind", "stock")
+      .order("as_of", { ascending: false });
+    if (error) return fail(error.message);
+    const rows = (data ?? []) as Record<string, unknown>[];
+    const [godowns, products, parties] = await Promise.all([
+      supabase.from("godowns").select("id, name"),
+      supabase.from("products").select("id, name"),
+      supabase.from("parties").select("id, name"),
+    ]);
+    const godownName = new Map(((godowns.data ?? []) as { id: string; name: string }[]).map((g) => [g.id, g.name]));
+    const productName = new Map(((products.data ?? []) as { id: string; name: string }[]).map((p) => [p.id, p.name]));
+    const partyName = new Map(((parties.data ?? []) as { id: string; name: string }[]).map((p) => [p.id, p.name]));
+    return ok(rows.map((r) => ({
+      ...r,
+      godown_name: godownName.get(r.godown_id as string) ?? r.godown_id,
+      product_name: productName.get(r.product_id as string) ?? r.product_id,
+      party_name: r.party_id ? (partyName.get(r.party_id as string) ?? r.party_id) : null,
+    })));
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/** Edits an opening-stock entry (quantity and/or date). Refused when
+ * the new quantity would drive the pool negative — stock already
+ * issued against the opening cannot be edited away. */
+export async function updateOpeningStock(input: {
+  id: string;
+  quantityKg: number;
+  asOf: string;
+}): Promise<ActionResult> {
+  try {
+    if (!input?.id) return fail("id is required");
+    if (!Number.isFinite(input.quantityKg) || input.quantityKg <= 0) {
+      return fail("Opening quantity must be > 0 kg");
+    }
+    if (!input.asOf?.trim()) return fail("Opening date is required");
+    const asOf = input.asOf.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf)) return fail("Opening date must be a valid date (YYYY-MM-DD)");
+    const parsed = new Date(`${asOf}T00:00:00Z`);
+    if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== asOf) {
+      return fail("Opening date must be a valid date (YYYY-MM-DD)");
+    }
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: existing } = await supabase
+      .from("opening_balances")
+      .select("*")
+      .eq("id", input.id)
+      .eq("balance_kind", "stock")
+      .maybeSingle();
+    if (!existing) return fail("Opening stock entry not found");
+    const partyId = (existing.party_id as string | null) ?? null;
+    const balance = await poolBalanceKg(supabase, existing.godown_id, existing.product_id, partyId);
+    const newBalance = roundWeight(balance - (Number(existing.quantity) || 0) + roundWeight(input.quantityKg));
+    if (newBalance < 0) {
+      return fail(
+        `This opening cannot be reduced to ${roundWeight(input.quantityKg)} kg — ${roundWeight(-(balance - (Number(existing.quantity) || 0)))} kg of it has already been issued, so the pool would go negative. Correct the difference with a stock adjustment instead.`,
+      );
+    }
+    const { data, error } = await supabase
+      .from("opening_balances")
+      .update({ quantity: roundWeight(input.quantityKg), as_of: asOf })
+      .eq("id", input.id)
+      .eq("balance_kind", "stock")
+      .select()
+      .single();
+    if (error) return fail(error.message);
+    await logAudit(supabase, {
+      action: "update",
+      entityType: "opening_balances",
+      entityId: input.id,
+      before: { quantity: existing.quantity, as_of: existing.as_of },
+      after: { quantity: roundWeight(input.quantityKg), as_of: asOf },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateInventory();
+    return ok(data);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/** Deletes an opening-stock entry. Refused when part of the opening
+ * has already been issued (deleting it would drive the pool
+ * negative) — reverse those issues first, or use an adjustment. */
+export async function deleteOpeningStock(id: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: existing } = await supabase
+      .from("opening_balances")
+      .select("*")
+      .eq("id", id)
+      .eq("balance_kind", "stock")
+      .maybeSingle();
+    if (!existing) return fail("Opening stock entry not found");
+    const partyId = (existing.party_id as string | null) ?? null;
+    const balance = await poolBalanceKg(supabase, existing.godown_id, existing.product_id, partyId);
+    const remaining = roundWeight(balance - (Number(existing.quantity) || 0));
+    if (remaining < 0) {
+      return fail(
+        `This opening cannot be deleted — ${roundWeight(-remaining)} kg of it has already been issued, so deleting it would make the stock negative. Reverse those issues first, or correct it with a stock adjustment.`,
+      );
+    }
+    const { error } = await supabase.from("opening_balances").delete().eq("id", id).eq("balance_kind", "stock");
+    if (error) return fail(error.message);
+    await logAudit(supabase, {
+      action: "delete",
+      entityType: "opening_balances",
+      entityId: id,
+      before: {
+        balance_kind: "stock",
+        godown_id: existing.godown_id,
+        product_id: existing.product_id,
+        party_id: partyId,
+        quantity: existing.quantity,
+        as_of: existing.as_of,
+      },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateInventory();
+    return ok({ id });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/** Hard-deletes a DRAFT stock transfer (no ledger movement yet). */
+export async function deleteTransferDraft(id: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data, error } = await supabase
+      .from("godown_transfers")
+      .delete()
+      .eq("id", id)
+      .eq("status", "draft")
+      .select("id")
+      .single();
+    if (error || !data) return fail("Only a draft transfer can be deleted — delete a posted transfer to reverse its stock instead");
+    await logAudit(supabase, {
+      action: "delete",
+      entityType: "godown_transfers",
+      entityId: id,
+      before: { status: "draft" },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateInventory();
+    return ok({ id });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/** Hard-deletes a DRAFT stock adjustment (no ledger movement yet). */
+export async function deleteAdjustmentDraft(id: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data, error } = await supabase
+      .from("stock_adjustments")
+      .delete()
+      .eq("id", id)
+      .eq("status", "draft")
+      .select("id")
+      .single();
+    if (error || !data) return fail("Only a draft adjustment can be deleted — delete a posted adjustment to reverse its stock instead");
+    await logAudit(supabase, {
+      action: "delete",
+      entityType: "stock_adjustments",
+      entityId: id,
+      before: { status: "draft" },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateInventory();
+    return ok({ id });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
 // ---------------- Transfers ----------------
 /** Creates a transfer in DRAFT status — no ledger movement until posted. */
 export async function createTransfer(input: {

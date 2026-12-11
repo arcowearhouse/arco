@@ -165,9 +165,6 @@ export function DaybookExpenseEditDialog({
             </select>
           </Field>
         )}
-        <Field id="edit-location" label="Location (optional)">
-          <input id="edit-location" value={editLocation} onChange={(e) => setEditLocation(e.target.value)} className={inputClass} />
-        </Field>
         <Field id="edit-description" label="Particulars / Description" required>
           <input id="edit-description" required value={editDescription} onChange={(e) => setEditDescription(e.target.value)} className={inputClass} />
         </Field>

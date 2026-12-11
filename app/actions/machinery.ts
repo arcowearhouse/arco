@@ -385,6 +385,143 @@ export async function createJobDraft(input: CreateJobDraftInput): Promise<Action
   }
 }
 
+// ---------------- Draft edit ----------------
+/** Rewrites a DRAFT job in place (header + lines, charge recomputed).
+ * No stock or money has moved for a draft, so nothing reverses. */
+export async function updateJobDraft(id: string, input: CreateJobDraftInput): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    if (!input?.customerId || !input?.machineId || !input?.godownId) {
+      return fail("customerId, machineId and godownId are required");
+    }
+    if (!input?.processingType?.trim()) return fail("processingType is required");
+    if (!input?.inputProductId) return fail("inputProductId is required");
+    const lines: JobLineInput[] | null = input.lines?.length
+      ? input.lines.map((l) => ({
+          inputProductId: l.inputProductId,
+          inputQtyKg: l.inputQtyKg,
+          outputProductId: l.outputProductId ?? null,
+          outputQtyKg: l.outputQtyKg ?? 0,
+          byproductProductId: l.byproductProductId ?? null,
+          byproductQtyKg: l.byproductQtyKg ?? 0,
+        }))
+      : null;
+    let totalInput = input.inputWeightKg;
+    let totalOutput = input.outputWeightKg ?? 0;
+    let totalByproduct = input.byproductWeightKg ?? 0;
+    if (lines) {
+      for (const line of lines) {
+        if (!line.inputProductId) return fail("Every job line needs an input product");
+        if (line.inputQtyKg < 0 || (line.outputQtyKg ?? 0) < 0 || (line.byproductQtyKg ?? 0) < 0) {
+          return fail("Job line quantities cannot be negative");
+        }
+      }
+      const totals = sumJobLines(lines);
+      totalInput = totals.totalInputKg;
+      totalOutput = totals.totalOutputKg;
+      totalByproduct = totals.totalByproductKg;
+    }
+    if (!(totalInput > 0)) return fail("inputWeightKg must be > 0");
+    if (totalOutput < 0 || (input.wasteWeightKg ?? 0) < 0 || totalByproduct < 0) {
+      return fail("Output, by-product and waste weights cannot be negative");
+    }
+    if (totalOutput + totalByproduct + (input.wasteWeightKg ?? 0) > totalInput) {
+      return fail("Output + by-product + waste exceeds input weight");
+    }
+    if (input.rate < 0) return fail("rate cannot be negative");
+    if (input.rateBasis === "per_bag" && !(input.bags !== undefined && input.bags >= 0)) {
+      return fail("bags (bag count) is required when rateBasis is per_bag");
+    }
+    if (input.bags !== undefined && (!Number.isFinite(input.bags) || input.bags < 0)) {
+      return fail("bags cannot be negative");
+    }
+    if (input.maundKg !== undefined && (!Number.isFinite(input.maundKg) || input.maundKg <= 0)) {
+      return fail("maundKg must be greater than zero when supplied");
+    }
+    let charge: number;
+    try {
+      charge = machineryCharge(
+        input.rateBasis === "per_bag" ? (input.bags ?? 0) : totalInput,
+        input.rateBasis,
+        input.rate,
+        input.maundKg,
+      );
+    } catch (e) {
+      return fail(errMessage(e));
+    }
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: existing } = await supabase.from("machinery_jobs").select("id, job_no, status").eq("id", id).maybeSingle();
+    if (!existing) return fail("Job not found");
+    if (existing.status !== "draft") return fail("Only a draft job can be edited — delete a posted job and record a new one instead");
+    const activeError = await checkProductsActive(supabase, [
+      input.inputProductId,
+      input.outputProductId,
+      input.byproductProductId,
+      ...(lines ?? []).flatMap((l) => [l.inputProductId, l.outputProductId, l.byproductProductId]),
+    ]);
+    if (activeError) return fail(activeError);
+    const firstLine = lines?.[0];
+    const { data: job, error } = await supabase
+      .from("machinery_jobs")
+      .update({
+        customer_id: input.customerId,
+        machine_id: input.machineId,
+        godown_id: input.godownId,
+        processing_type: input.processingType.trim(),
+        input_product_id: firstLine?.inputProductId ?? input.inputProductId,
+        input_weight_kg: roundWeight(totalInput),
+        output_product_id: firstLine?.outputProductId ?? input.outputProductId ?? null,
+        output_weight_kg: roundWeight(totalOutput),
+        byproduct_product_id: firstLine?.byproductProductId ?? input.byproductProductId ?? null,
+        byproduct_weight_kg: roundWeight(totalByproduct),
+        waste_weight_kg: roundWeight(input.wasteWeightKg ?? 0),
+        bags: input.bags ?? null,
+        maund_kg: input.maundKg ?? null,
+        rate_basis: input.rateBasis,
+        rate: input.rate,
+        service_charge: charge,
+        is_customer_owned: input.isCustomerOwned ?? false,
+      })
+      .eq("id", id)
+      .eq("status", "draft")
+      .select()
+      .single();
+    if (error) return fail(error.message);
+    const { error: delError } = await supabase.from("machinery_job_lines").delete().eq("job_id", id);
+    if (delError) return fail(delError.message);
+    if (lines) {
+      const { error: lError } = await supabase.from("machinery_job_lines").insert(
+        lines.map((line, i) => ({
+          job_id: id,
+          line_no: i,
+          input_product_id: line.inputProductId,
+          input_qty_kg: roundWeight(line.inputQtyKg),
+          output_product_id: line.outputProductId ?? null,
+          output_qty_kg: roundWeight(line.outputQtyKg ?? 0),
+          byproduct_product_id: line.byproductProductId ?? null,
+          byproduct_qty_kg: roundWeight(line.byproductQtyKg ?? 0),
+        })),
+      );
+      if (lError) return fail(lError.message);
+    }
+    await logAudit(supabase, {
+      action: "update",
+      entityType: "machinery_jobs",
+      entityId: id,
+      voucherNo: existing.job_no,
+      after: { service_charge: charge, input_weight_kg: roundWeight(totalInput) },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateMachinery();
+    return ok(job);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
 // ---------------- Draft delete (orphan drafts) ----------------
 /** Delete a job that never posted (e.g. its post failed). Posted and
  * reversed jobs are never deleted — they reverse, with a reason. */

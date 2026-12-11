@@ -723,6 +723,133 @@ export async function createBatchDraft(input: {
   }
 }
 
+/** Rewrites a DRAFT batch in place (header + inputs + outputs).
+ * No stock has moved for a draft, so nothing reverses. */
+export async function updateBatchDraft(
+  id: string,
+  input: {
+    machineId: string;
+    godownId: string;
+    plannedSizeKg: number;
+    isCustomerOwned?: boolean;
+    ownerPartyId?: string;
+    customerId?: string | null;
+    varianceReason?: string | null;
+    inputs: { productId: string; actualQtyKg: number; plannedQtyKg?: number; partyId?: string }[];
+    outputProductId: string;
+    actualOutputKg: number;
+    byproductProductId?: string;
+    byproductKg?: number;
+    wasteKg?: number;
+    packagingTypeId?: string;
+    bagsConsumed?: number;
+    packingRatePerBag?: number;
+    damagedBags?: number;
+  },
+): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    if (!input?.machineId || !input?.godownId || !input?.outputProductId) {
+      return fail("machineId, godownId and outputProductId are required");
+    }
+    if (!input.inputs?.length) return fail("A batch needs at least one actual input");
+    if (input.plannedSizeKg <= 0) return fail("plannedSizeKg must be > 0");
+    if (input.actualOutputKg < 0) return fail("actualOutputKg must be >= 0");
+    for (const item of input.inputs) {
+      if (!item.productId || item.actualQtyKg < 0) return fail("Every input needs a productId and actualQtyKg >= 0");
+    }
+    if ((input.bagsConsumed ?? 0) < 0 || (input.packingRatePerBag ?? 0) < 0 || (input.damagedBags ?? 0) < 0) {
+      return fail("Bags consumed, packing rate and damaged bags cannot be negative");
+    }
+    const draftBalance = validateMassBalance({
+      inputKg: input.inputs.reduce((s, i) => s + i.actualQtyKg, 0),
+      outputKg: input.actualOutputKg,
+      byproductKg: input.byproductKg ?? 0,
+      wasteKg: input.wasteKg ?? 0,
+    });
+    if (draftBalance) return fail(draftBalance);
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: existing } = await supabase.from("production_batches").select("id, batch_no, status").eq("id", id).maybeSingle();
+    if (!existing) return fail("Batch not found");
+    if (existing.status !== "draft") return fail("Only a draft batch can be edited — delete a posted batch and run a new one instead");
+    const activeError = await checkProductsActive(supabase, [
+      input.outputProductId,
+      input.byproductProductId,
+      ...input.inputs.map((i) => i.productId),
+    ]);
+    if (activeError) return fail(activeError);
+    const totalInput = roundWeight(input.inputs.reduce((s, i) => s + i.actualQtyKg, 0));
+    const { data: batch, error } = await supabase
+      .from("production_batches")
+      .update({
+        machine_id: input.machineId,
+        godown_id: input.godownId,
+        planned_size_kg: roundWeight(input.plannedSizeKg),
+        actual_input_kg: totalInput,
+        actual_output_kg: roundWeight(input.actualOutputKg),
+        output_product_id: input.outputProductId,
+        byproduct_product_id: input.byproductProductId ?? null,
+        byproduct_kg: roundWeight(input.byproductKg ?? 0),
+        waste_kg: roundWeight(input.wasteKg ?? 0),
+        yield_pct: yieldPct(input.actualOutputKg, totalInput),
+        packaging_type_id: input.packagingTypeId ?? null,
+        bags_consumed: input.bagsConsumed ?? 0,
+        packing_rate_per_bag: input.packingRatePerBag ?? 0,
+        damaged_bags: input.damagedBags ?? 0,
+        is_customer_owned: input.isCustomerOwned ?? false,
+        owner_party_id: input.ownerPartyId ?? null,
+        customer_id: input.customerId ?? null,
+        variance_reason: input.varianceReason?.trim() || null,
+      })
+      .eq("id", id)
+      .eq("status", "draft")
+      .select()
+      .single();
+    if (error) return fail(error.message);
+    const { error: delInError } = await supabase.from("production_batch_inputs").delete().eq("batch_id", id);
+    if (delInError) return fail(delInError.message);
+    const inputRows = input.inputs.map((item) => ({
+      batch_id: id,
+      product_id: item.productId,
+      planned_qty_kg: roundWeight(item.plannedQtyKg ?? 0),
+      actual_qty_kg: roundWeight(item.actualQtyKg),
+      party_id: item.partyId ?? (input.isCustomerOwned ? input.ownerPartyId ?? null : null),
+    }));
+    const { error: iError } = await supabase.from("production_batch_inputs").insert(inputRows);
+    if (iError) return fail(iError.message);
+    const { error: delOutError } = await supabase.from("production_batch_outputs").delete().eq("batch_id", id);
+    if (delOutError) return fail(delOutError.message);
+    const outputRows = [
+      { batch_id: id, product_id: input.outputProductId, output_type: "finished", qty_kg: roundWeight(input.actualOutputKg) },
+    ];
+    if (input.byproductProductId && (input.byproductKg ?? 0) > 0) {
+      outputRows.push({
+        batch_id: id,
+        product_id: input.byproductProductId,
+        output_type: "byproduct",
+        qty_kg: roundWeight(input.byproductKg ?? 0),
+      });
+    }
+    const { error: oError } = await supabase.from("production_batch_outputs").insert(outputRows);
+    if (oError) return fail(oError.message);
+    await logAudit(supabase, {
+      action: "update",
+      entityType: "production_batches",
+      entityId: id,
+      voucherNo: existing.batch_no,
+      after: { actual_input_kg: totalInput, actual_output_kg: roundWeight(input.actualOutputKg) },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateProduction();
+    return ok({ ...batch, inputs: inputRows, outputs: outputRows });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
 export async function postBatch(id: string, clientToken?: string, varianceReason?: string): Promise<ActionResult> {
   try {
     if (!id) return fail("id is required");
@@ -1544,6 +1671,89 @@ export async function createPackingRecord(input: {
     });
     revalidateProduction();
     return ok(record);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/** Deletes a standalone packing record by reversing it: the bags it
+ * consumed (packed + damaged) go back into packaging stock with a
+ * bardana ledger row, and the record is marked reversed. Batch-linked
+ * packing is removed by deleting its batch instead. */
+export async function reversePackingRecord(id: string, reason: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    if (!reason?.trim()) return fail("A reason is mandatory to delete a packing record");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: record, error } = await supabase.from("packing_records").select("*").eq("id", id).maybeSingle();
+    if (error) return fail(error.message);
+    if (!record) return fail("Packing record not found");
+    if (record.status === "reversed") return ok(record);
+    if (record.status !== "posted") return fail(`Only a posted packing record can be deleted (status: ${record.status})`);
+    if (record.job_or_batch_id) {
+      return fail("This packing belongs to a production batch — delete the batch to reverse its packing and stock together");
+    }
+    // Bags to restore, per packaging type: packing lines when present,
+    // else the header counts. Damaged bags belong to the header type.
+    const bagsByType = new Map<string, number>();
+    const { data: lines } = await supabase.from("packing_lines").select("*").eq("packing_record_id", id);
+    if ((lines ?? []).length) {
+      for (const line of lines as { packaging_type_id: string; bags: number }[]) {
+        bagsByType.set(line.packaging_type_id, (bagsByType.get(line.packaging_type_id) ?? 0) + (Number(line.bags) || 0));
+      }
+    } else if (record.packaging_type_id) {
+      bagsByType.set(record.packaging_type_id, Number(record.bags_count) || 0);
+    }
+    if (record.packaging_type_id) {
+      bagsByType.set(record.packaging_type_id, (bagsByType.get(record.packaging_type_id) ?? 0) + (Number(record.damaged_bags) || 0));
+    }
+    const date = new Date().toISOString();
+    for (const [typeId, qty] of bagsByType) {
+      if (!(qty > 0)) continue;
+      const { data: pkg } = await supabase.from("packaging_types").select("id, current_stock").eq("id", typeId).maybeSingle();
+      if (!pkg) continue;
+      const { error: pkgError } = await supabase
+        .from("packaging_types")
+        .update({ current_stock: Number(pkg.current_stock) + qty })
+        .eq("id", typeId);
+      if (pkgError) return fail(pkgError.message);
+      await clearMastersCache();
+      await bardanaEntry(supabase, {
+        date,
+        voucherType: "packing_reversal",
+        voucherId: record.packing_no ?? id,
+        voucherNo: `${record.packing_no ?? "PCK"}-R`,
+        packagingTypeId: typeId,
+        godownId: null,
+        inQty: qty,
+        outQty: 0,
+        notes: `Packing reversal: ${reason.trim()}`,
+        userId: gate.actor.userId,
+      });
+    }
+    const { data: updated, error: uError } = await supabase
+      .from("packing_records")
+      .update({ status: "reversed" })
+      .eq("id", id)
+      .eq("status", "posted")
+      .select()
+      .single();
+    if (uError || !updated) return fail("Packing record could not be deleted (concurrent change?)");
+    await logAudit(supabase, {
+      action: "reverse",
+      entityType: "packing_record",
+      entityId: id,
+      voucherNo: record.packing_no,
+      before: { status: "posted" },
+      after: { status: "reversed" },
+      reason: reason.trim(),
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateProduction();
+    return ok(updated);
   } catch (e) {
     return fail(errMessage(e));
   }

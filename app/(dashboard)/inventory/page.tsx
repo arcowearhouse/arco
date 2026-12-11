@@ -18,7 +18,7 @@ import {
   Trash2,
   Download,
 } from "lucide-react"
-import { getInventoryInitData, getStockSummary, getStockLedger, getStockAgeing, reverseTransfer, createAdjustment, postAdjustment, reverseAdjustment, listTransfers, listAdjustments, createOpeningStock } from "@/app/actions/inventory"
+import { getInventoryInitData, getStockSummary, getStockLedger, getStockAgeing, reverseTransfer, createAdjustment, postAdjustment, reverseAdjustment, listTransfers, listAdjustments, createOpeningStock, listOpeningStocks, updateOpeningStock, deleteOpeningStock, deleteTransferDraft, deleteAdjustmentDraft } from "@/app/actions/inventory"
 import { listGodowns, listProducts, listParties } from "@/app/actions/masters"
 import { StockLedgerEntry, Godown, Product, Party } from "@/lib/types/database"
 import { formatWeight, formatBags, formatDateTime } from "@/lib/utils"
@@ -29,6 +29,7 @@ import {
   EmptyState,
   FilterBanner,
   ReversalDialog,
+  ConfirmDialog,
   getUrlFilter,
 } from "@/components/erp-ui"
 import { InventorySkeleton } from "@/components/route-skeletons"
@@ -123,7 +124,7 @@ const CountRow = React.memo(function CountRow(props: {
 })
 
 export default function InventoryPage() {
-  const [activeTab, setActiveTab] = React.useState<"summary" | "ledger" | "transfers" | "adjustments" | "count" | "ageing">("summary")
+  const [activeTab, setActiveTab] = React.useState<"summary" | "ledger" | "transfers" | "adjustments" | "openings" | "count" | "ageing">("summary")
   const [rawSummary, setRawSummary] = React.useState<any[]>([])
   const [transfers, setTransfers] = React.useState<any[]>([])
   const [adjustments, setAdjustments] = React.useState<any[]>([])
@@ -168,6 +169,16 @@ export default function InventoryPage() {
   const blankOpeningRow = (date: string): OpeningRow => ({ godown: "", product: "", owner: "", qty: "", date })
   const [openingRows, setOpeningRows] = React.useState<OpeningRow[]>([blankOpeningRow(new Date().toISOString().slice(0, 10))])
   const [openingError, setOpeningError] = React.useState("")
+  const [openingStocks, setOpeningStocks] = React.useState<any[]>([])
+  const [openingEditTarget, setOpeningEditTarget] = React.useState<any | null>(null)
+  const [openingEditQty, setOpeningEditQty] = React.useState("")
+  const [openingEditDate, setOpeningEditDate] = React.useState("")
+  const [openingEditError, setOpeningEditError] = React.useState("")
+  const [openingEditPending, setOpeningEditPending] = React.useState(false)
+  const [openingDeleteTarget, setOpeningDeleteTarget] = React.useState<any | null>(null)
+  const [openingDeletePending, setOpeningDeletePending] = React.useState(false)
+  const [draftDeleteTarget, setDraftDeleteTarget] = React.useState<{ kind: "transfer" | "adjustment"; row: any } | null>(null)
+  const [draftDeletePending, setDraftDeletePending] = React.useState(false)
   const [openingPending, setOpeningPending] = React.useState(false)
   const updateOpeningRow = (index: number, field: keyof OpeningRow, value: string) =>
     setOpeningRows((prev) => prev.map((row, i) => (i === index ? { ...row, [field]: value } : row)))
@@ -227,6 +238,69 @@ export default function InventoryPage() {
     else applyLedgerPage(le, godownList, productList)
     setLedgerPage(page)
   }, [applyLedgerPage])
+
+  const loadOpeningStocks = React.useCallback(async () => {
+    const res = await listOpeningStocks()
+    if (res.success && Array.isArray(res.data)) setOpeningStocks(res.data)
+  }, [])
+
+  const handleOpeningEditSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!openingEditTarget || openingEditPending) return
+    const qty = Number(openingEditQty)
+    if (!Number.isFinite(qty) || qty <= 0) return setOpeningEditError("Enter the quantity in kg — it must be greater than 0.")
+    if (!isRealYyyyMmDd(openingEditDate)) return setOpeningEditError("Select a valid opening date.")
+    setOpeningEditError("")
+    setOpeningEditPending(true)
+    try {
+      const res = await updateOpeningStock({ id: openingEditTarget.id, quantityKg: qty, asOf: openingEditDate })
+      if (!res.success) return setOpeningEditError(res.error ?? "Could not update the opening stock.")
+      setOpeningEditTarget(null)
+      setTransferNotice(`Opening stock updated — ${openingEditTarget.product_name} is now ${qty} kg.`)
+      await Promise.all([loadOpeningStocks(), loadData()])
+    } finally {
+      setOpeningEditPending(false)
+    }
+  }
+
+  const handleOpeningDelete = async () => {
+    if (!openingDeleteTarget || openingDeletePending) return
+    setOpeningDeletePending(true)
+    try {
+      const res = await deleteOpeningStock(openingDeleteTarget.id)
+      if (!res.success) {
+        setTransferError(res.error ?? "Could not delete the opening stock.")
+        setOpeningDeleteTarget(null)
+        return
+      }
+      setOpeningDeleteTarget(null)
+      setTransferNotice(`Opening stock deleted — ${openingDeleteTarget.product_name} opening removed.`)
+      await Promise.all([loadOpeningStocks(), loadData()])
+    } finally {
+      setOpeningDeletePending(false)
+    }
+  }
+
+  const handleDraftDelete = async () => {
+    if (!draftDeleteTarget || draftDeletePending) return
+    setDraftDeletePending(true)
+    try {
+      const res = draftDeleteTarget.kind === "transfer"
+        ? await deleteTransferDraft(draftDeleteTarget.row.id)
+        : await deleteAdjustmentDraft(draftDeleteTarget.row.id)
+      if (!res.success) {
+        setTransferError(res.error ?? "Could not delete the draft.")
+        setDraftDeleteTarget(null)
+        return
+      }
+      setDraftDeleteTarget(null)
+      setTransferNotice("Draft deleted.")
+      if (draftDeleteTarget.kind === "transfer") await loadTransfersPage(transferPage)
+      else await loadAdjustmentsPage(adjustmentPage)
+    } finally {
+      setDraftDeletePending(false)
+    }
+  }
 
   const loadTransfersPage = React.useCallback(async (page: number) => {
     const tr = await listTransfers({ page, pageSize: 50 })
@@ -376,10 +450,12 @@ export default function InventoryPage() {
       void loadTransfersPage(1)
     } else if (activeTab === "adjustments" && adjustments.length === 0) {
       void loadAdjustmentsPage(1)
+    } else if (activeTab === "openings" && openingStocks.length === 0) {
+      void loadOpeningStocks()
     } else if (activeTab === "ageing" && ageing.length === 0) {
       void loadAgeingData()
     }
-  }, [activeTab, ledgerEntries.length, transfers.length, adjustments.length, ageing.length, loadLedgerPage, selectedGodown, godowns, products, lotFilter, loadTransfersPage, loadAdjustmentsPage, loadAgeingData])
+  }, [activeTab, ledgerEntries.length, transfers.length, adjustments.length, ageing.length, loadLedgerPage, selectedGodown, godowns, products, lotFilter, loadTransfersPage, loadAdjustmentsPage, loadAgeingData, openingStocks.length, loadOpeningStocks])
 
   React.useEffect(() => {
     if (godowns.length > 0 && !countGodown) {
@@ -508,6 +584,7 @@ export default function InventoryPage() {
     if (activeTab === "summary") return { rows: filteredSummary.map((r) => ({ godown: r.godown_name, product: r.product_name, owner: r.party_name || "Company", stock_kg: r.balance_kg, min_stock: r.min_stock_kg || 0, below_min: r.below_min_stock ? "yes" : "no" })), filename: "godown_stock_summary", columns: [{ key: "godown", label: "Godown" }, { key: "product", label: "Product" }, { key: "owner", label: "Owner" }, { key: "stock_kg", label: "Stock (kg)" }, { key: "min_stock", label: "Min stock" }, { key: "below_min", label: "Below min" }], options: { title: "Godown Stock Summary", totals: { stock_kg: filteredSummary.reduce((a, r) => a + (Number(r.balance_kg) || 0), 0) } }, report: "inventory_summary" }
     if (activeTab === "transfers") return { rows: transfers.map((t: any) => ({ transfer_no: t.transfer_no, date: t.date, from: godownNameMap.get(t.from_godown_id) ?? "Not set", to: godownNameMap.get(t.to_godown_id) ?? "Not set", product: productNameMap.get(t.product_id) ?? t.product_id, quantity_kg: t.quantity, status: t.status })), filename: "transfers", columns: [{ key: "transfer_no", label: "Transfer no" }, { key: "date", label: "Date" }, { key: "from", label: "From" }, { key: "to", label: "To" }, { key: "product", label: "Product" }, { key: "quantity_kg", label: "Quantity (kg)" }, { key: "status", label: "Status" }], options: { title: "Stock Transfers", totals: { quantity_kg: transfers.reduce((a, t: any) => a + (Number(t.quantity) || 0), 0) } }, report: "inventory_transfers" }
     if (activeTab === "adjustments") return { rows: adjustments.map((a: any) => ({ adjustment_no: a.adjustment_no, date: a.date, godown: godownNameMap.get(a.godown_id) ?? a.godown_id, product: productNameMap.get(a.product_id) ?? a.product_id, before_kg: a.quantity_before, after_kg: a.quantity_after, status: a.status })), filename: "adjustments", columns: [{ key: "adjustment_no", label: "Adjustment no" }, { key: "date", label: "Date" }, { key: "godown", label: "Godown" }, { key: "product", label: "Product" }, { key: "before_kg", label: "Before (kg)" }, { key: "after_kg", label: "After (kg)" }, { key: "status", label: "Status" }], options: { title: "Stock Adjustments" }, report: "inventory_adjustments" }
+    if (activeTab === "openings") return { rows: openingStocks.map((o: any) => ({ date: o.as_of, godown: o.godown_name, product: o.product_name, owner: o.party_name || "Company", quantity_kg: o.quantity })), filename: "opening_stock", columns: [{ key: "date", label: "Date" }, { key: "godown", label: "Godown" }, { key: "product", label: "Product" }, { key: "owner", label: "Owner" }, { key: "quantity_kg", label: "Quantity (kg)" }], options: { title: "Opening Stock", totals: { quantity_kg: openingStocks.reduce((a, o: any) => a + (Number(o.quantity) || 0), 0) } }, report: "inventory_openings" }
     return { rows: filteredLedger.map((e) => ({ date: e.date, voucher_no: e.voucher_no, type: e.voucher_type, godown: e.godown_name, product: e.product_name, inward_kg: e.inward_qty, outward_kg: e.outward_qty, balance_kg: e.running_balance, notes: e.notes || "" })), filename: "stock_movement_ledger", columns: [{ key: "date", label: "Date" }, { key: "voucher_no", label: "Voucher" }, { key: "type", label: "Type" }, { key: "godown", label: "Godown" }, { key: "product", label: "Product" }, { key: "inward_kg", label: "Inward (kg)" }, { key: "outward_kg", label: "Outward (kg)" }, { key: "balance_kg", label: "Balance (kg)" }, { key: "notes", label: "Notes" }], options: { title: "Stock Movement Ledger", totals: { inward_kg: filteredLedger.reduce((a, e) => a + (Number(e.inward_qty) || 0), 0), outward_kg: filteredLedger.reduce((a, e) => a + (Number(e.outward_qty) || 0), 0) } }, report: "inventory_ledger" }
   }
   const handleInventoryExport = async (format: "csv" | "xlsx" | "pdf") => {
@@ -638,6 +715,17 @@ export default function InventoryPage() {
             }`}
           >
             Adjustments ({adjustmentTotal})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("openings")}
+            className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-all cursor-pointer ${
+              activeTab === "openings"
+                ? "bg-primary text-primary-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            Opening Stock ({openingStocks.length})
           </button>
           <button
             type="button"
@@ -855,7 +943,10 @@ export default function InventoryPage() {
                     <td className="py-3 text-center">{t.status === "draft" ? "Draft" : t.status === "reversed" ? "Reversed" : "Posted"}</td>
                     <td className="py-3 text-center">
                       {t.status === "posted" && (
-                        <button type="button" onClick={() => setRevTransfer(t)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Reverse</button>
+                        <button type="button" onClick={() => setRevTransfer(t)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                      )}
+                      {t.status === "draft" && (
+                        <button type="button" onClick={() => setDraftDeleteTarget({ kind: "transfer", row: t })} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
                       )}
                     </td>
                   </tr>
@@ -913,8 +1004,49 @@ export default function InventoryPage() {
                     <td className="py-3 text-center">{a.status === "draft" ? "Draft" : a.status === "reversed" ? "Reversed" : "Posted"}</td>
                     <td className="py-3 text-center">
                       {a.status === "posted" && (
-                        <button type="button" onClick={() => setRevAdjustment(a)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Reverse</button>
+                        <button type="button" onClick={() => setRevAdjustment(a)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
                       )}
+                      {a.status === "draft" && (
+                        <button type="button" onClick={() => setDraftDeleteTarget({ kind: "adjustment", row: a })} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {activeTab === "openings" && (
+        <div className="expensive-card p-5">
+          <p className="text-xs text-muted-foreground mb-3">Opening stock entries add their quantity to the stock summary. Edit or delete an entry here — deleting is refused when part of the opening has already been issued, so stock can never go negative.</p>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs min-w-[720px]">
+              <thead>
+                <tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold">
+                  <th className="pb-3 font-bold">Date</th>
+                  <th className="pb-3 font-bold">Godown</th>
+                  <th className="pb-3 font-bold">Product</th>
+                  <th className="pb-3 font-bold">Owner</th>
+                  <th className="pb-3 font-bold text-right">Quantity</th>
+                  <th className="pb-3 font-bold text-center">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {openingStocks.length === 0 && (
+                  <tr><td colSpan={6} className="py-4"><EmptyState title="No opening stock yet" hint="Use Add Opening Stock to record stock already in the godown." /></td></tr>
+                )}
+                {openingStocks.map((o: any) => (
+                  <tr key={o.id} className="hover:bg-muted transition-colors">
+                    <td className="py-3 text-muted-foreground">{formatDateTime(o.as_of)}</td>
+                    <td className="py-3 text-muted-foreground">{o.godown_name}</td>
+                    <td className="py-3 font-semibold text-foreground">{o.product_name}</td>
+                    <td className="py-3 text-muted-foreground">{o.party_name || "Company"}</td>
+                    <td className="py-3 text-right font-bold text-foreground">{formatWeight(Number(o.quantity) || 0)}</td>
+                    <td className="py-3 text-center">
+                      <button type="button" onClick={() => { setOpeningEditTarget(o); setOpeningEditQty(String(o.quantity ?? "")); setOpeningEditDate(String(o.as_of ?? "").slice(0, 10)); setOpeningEditError("") }} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+                      <button type="button" onClick={() => setOpeningDeleteTarget(o)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
                     </td>
                   </tr>
                 ))}
@@ -1146,6 +1278,48 @@ export default function InventoryPage() {
           </div>
         </form>
       </Modal>
+      <Modal
+        open={!!openingEditTarget}
+        onClose={() => setOpeningEditTarget(null)}
+        title="Edit Opening Stock"
+        description={openingEditTarget ? `${openingEditTarget.product_name} in ${openingEditTarget.godown_name}` : ""}
+      >
+        <form onSubmit={handleOpeningEditSubmit} className="space-y-4 text-xs">
+          {openingEditError && <p className="text-xs text-red-600 dark:text-red-400">{openingEditError}</p>}
+          <div>
+            <label className="block font-medium text-foreground mb-1" htmlFor="opening-edit-qty">Quantity (kg) *</label>
+            <input id="opening-edit-qty" type="number" value={openingEditQty} onChange={(e) => setOpeningEditQty(e.target.value)} className={inputClass} min="0" step="0.01" />
+          </div>
+          <div>
+            <label className="block font-medium text-foreground mb-1" htmlFor="opening-edit-date">Opening Date *</label>
+            <input id="opening-edit-date" type="date" value={openingEditDate} onChange={(e) => setOpeningEditDate(e.target.value)} className={inputClass} />
+          </div>
+          <div className="flex items-center justify-end gap-3 pt-2">
+            <button type="button" onClick={() => setOpeningEditTarget(null)} className={secondaryButtonClass}>Cancel</button>
+            <button type="submit" disabled={openingEditPending} className={primaryButtonClass}>
+              <span>{openingEditPending ? "Saving…" : "Save Changes"}</span>
+            </button>
+          </div>
+        </form>
+      </Modal>
+      <ConfirmDialog
+        open={!!openingDeleteTarget}
+        title="Delete this opening stock?"
+        description={openingDeleteTarget ? `The ${formatWeight(Number(openingDeleteTarget.quantity) || 0)} opening for ${openingDeleteTarget.product_name} in ${openingDeleteTarget.godown_name} will be removed and the stock summary will drop by that amount.` : ""}
+        confirmLabel="Delete Opening Stock"
+        pending={openingDeletePending}
+        onConfirm={() => void handleOpeningDelete()}
+        onCancel={() => setOpeningDeleteTarget(null)}
+      />
+      <ConfirmDialog
+        open={!!draftDeleteTarget}
+        title="Delete this draft?"
+        description="This draft has not moved any stock yet. Deleting it removes the entry completely."
+        confirmLabel="Delete Draft"
+        pending={draftDeletePending}
+        onConfirm={() => void handleDraftDelete()}
+        onCancel={() => setDraftDeleteTarget(null)}
+      />
       <ReversalDialog
         open={!!revTransfer}
         voucherLabel={revTransfer?.transfer_no ?? ""}

@@ -23,7 +23,7 @@ import Link from "next/link"
 import * as React from "react"
 import { CheckCircle2, ChevronRight } from "lucide-react"
 import { postToken } from "@/lib/idempotency"
-import { createBatchDraft, postBatch } from "@/app/actions/production"
+import { createBatchDraft, postBatch, updateBatchDraft } from "@/app/actions/production"
 import { listGodowns, listProducts, listMachines, listParties, createParty, createGodown, createProduct, createMachine } from "@/app/actions/masters"
 import { InlineAdd, PARTY_FIELDS, GODOWN_FIELDS, PRODUCT_FIELDS, MACHINE_FIELDS } from "@/components/print/inline-add"
 import type { ProductionBatch, Godown, Product, Machine } from "@/lib/types/database"
@@ -48,6 +48,7 @@ export function ProductionBatchDialog({
   setParties,
   onSaved,
   onPrinted,
+  editDraft,
 }: {
   open: boolean
   onClose: () => void
@@ -68,10 +69,11 @@ export function ProductionBatchDialog({
   onSaved: (notice: string) => Promise<void> | void
   /** Page shows the batch sheet for this posted batch. */
   onPrinted: (b: { id: string; batch_no: string }) => Promise<void> | void
+  /** When set, the dialog edits this draft in place instead of creating. */
+  editDraft?: any | null
 }) {
   const [machineId, setMachineId] = React.useState("")
   const [godownId, setGodownId] = React.useState("")
-  const [recipeId, setRecipeId] = React.useState("")
   const [inputLines, setInputLines] = React.useState<{ key: number; productId: string; qty: number }[]>([{ key: 1, productId: "", qty: 10000 }])
   const [outputProductId, setOutputProductId] = React.useState("")
   const [byProductId, setByProductId] = React.useState("")
@@ -82,10 +84,7 @@ export function ProductionBatchDialog({
   const [bagsConsumed] = React.useState<number>(0)
   const [packingRatePerBag] = React.useState<number>(0)
   const [damagedBags] = React.useState<number>(0)
-  const [batchNotes, setBatchNotes] = React.useState("")
   const [batchCustomerId, setBatchCustomerId] = React.useState("")
-  const [batchOrderRef, setBatchOrderRef] = React.useState("")
-  const [batchOperatorName, setBatchOperatorName] = React.useState("")
   const [isCustomerOwned, setIsCustomerOwned] = React.useState(false)
   const [batchOwnerPartyId, setBatchOwnerPartyId] = React.useState("")
   const [varianceReason, setVarianceReason] = React.useState("")
@@ -98,22 +97,41 @@ export function ProductionBatchDialog({
 
   React.useEffect(() => {
     if (!open) return
+    if (editDraft) {
+      setMachineId(editDraft.machine_id ?? "")
+      setGodownId(editDraft.godown_id ?? "")
+      const draftInputs = Array.isArray(editDraft.production_batch_inputs) && editDraft.production_batch_inputs.length
+        ? editDraft.production_batch_inputs
+        : [{ product_id: editDraft.output_product_id ?? "", actual_qty_kg: Number(editDraft.actual_input_kg) || 0 }]
+      setInputLines(draftInputs.map((l: any, i: number) => ({ key: i + 1, productId: l.product_id ?? "", qty: Number(l.actual_qty_kg) || 0 })))
+      setOutputProductId(editDraft.output_product_id ?? "")
+      setByProductId(editDraft.byproduct_product_id ?? "")
+      setOutputWeightKg(Number(editDraft.actual_output_kg) || 0)
+      setByProductKg(Number(editDraft.byproduct_kg) || 0)
+      setWasteKg(Number(editDraft.waste_kg) || 0)
+      setBatchCustomerId(editDraft.customer_id ?? "")
+      setIsCustomerOwned(!!editDraft.is_customer_owned)
+      setBatchOwnerPartyId(editDraft.owner_party_id ?? "")
+      setVarianceReason(editDraft.variance_reason ?? "")
+      setError("")
+      setBatchFieldErr("")
+      setIsPending(false)
+      setShowPostConfirm(false)
+      setDraftBatch(null)
+      return
+    }
     const rawSeeds = products.filter((p) => p.category === "raw_seed")
     const finSeeds = products.filter((p) => p.category === "finished_seed")
     const byProds = products.filter((p) => p.category === "by_product")
     setMachineId(machines[0]?.id ?? "")
     setGodownId(godowns[0]?.id ?? "")
-    setRecipeId(recipes[0]?.id ?? "")
     setInputLines([{ key: 1, productId: rawSeeds[0]?.id ?? "", qty: 10000 }])
     setOutputProductId(finSeeds[0]?.id ?? "")
     setByProductId(byProds[0]?.id ?? "")
     setOutputWeightKg(9200)
     setByProductKg(550)
     setWasteKg(250)
-    setBatchNotes("Certified seed standard production batch")
     setBatchCustomerId("")
-    setBatchOrderRef("ORD-2026-081")
-    setBatchOperatorName(machines[0]?.operator_name ?? "Ustad Farooq")
     setIsCustomerOwned(false)
     setBatchOwnerPartyId("")
     setVarianceReason("")
@@ -138,23 +156,6 @@ export function ProductionBatchDialog({
       .filter((r) => r.product_id === productId && r.godown_id === godownId && (r.party_id ?? null) === effectiveOwnerPartyId)
       .reduce((a, r) => a + (Number(r.balance_kg) || 0), 0)
 
-  const handleRecipeSelect = (id: string) => {
-    setRecipeId(id)
-    if (!id) return
-    const recipe = recipes.find((r: any) => r.id === id)
-    if (!recipe) return
-    if (recipe.output_product_id) setOutputProductId(recipe.output_product_id)
-    const items = (recipe.recipe_items ?? []) as { product_id: string; required_ratio_pct: number }[]
-    if (items.length) {
-      setInputLines(
-        items.map((item, i) => ({
-          key: Date.now() + i,
-          productId: item.product_id,
-          qty: totalInputKg > 0 ? Math.round((totalInputKg * Number(item.required_ratio_pct)) / 100) : 0,
-        })),
-      )
-    }
-  }
 
   const validateBatchForm = (): { field: string; message: string } | null => {
     if (!machineId) return { field: "machine", message: "Select the machine / cleaning plant for this batch." }
@@ -184,7 +185,6 @@ export function ProductionBatchDialog({
   }
 
   const batchDraftPayload = () => ({
-    recipeId: recipeId || undefined,
     machineId,
     godownId,
     plannedSizeKg: totalInputKg,
@@ -198,12 +198,9 @@ export function ProductionBatchDialog({
     bagsConsumed,
     packingRatePerBag,
     damagedBags,
-    notes: batchNotes || undefined,
     isCustomerOwned,
     ownerPartyId: effectiveOwnerPartyId ?? undefined,
     customerId: batchCustomerId || undefined,
-    orderRef: batchOrderRef || undefined,
-    operatorName: batchOperatorName || undefined,
     varianceReason: varianceReason || undefined,
   })
 
@@ -236,8 +233,7 @@ export function ProductionBatchDialog({
       waste_kg: wasteKg,
       yield_pct: calculatedYield,
       status: "draft",
-      notes: batchNotes || undefined,
-      created_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
     })
     setShowPostConfirm(true)
   }
@@ -254,6 +250,16 @@ export function ProductionBatchDialog({
     setError("")
     setIsPending(true)
     try {
+      if (editDraft) {
+        const updated = await updateBatchDraft(editDraft.id, batchDraftPayload())
+        if (!updated.success) {
+          setError(updated.error ?? "Could not save the batch changes.")
+          return
+        }
+        await onSaved(`${editDraft.batch_no ?? "Batch"} updated — still a draft, post it from the list below.`)
+        onClose()
+        return
+      }
       const created = await createBatchDraft(batchDraftPayload())
       if (!created.success || !(created.data as any)?.id) {
         setError(created.error ?? "Could not save the batch draft.")
@@ -271,13 +277,24 @@ export function ProductionBatchDialog({
     postGuard.current = true
     setIsPending(true)
     try {
-      const created = await createBatchDraft(batchDraftPayload())
-      if (!created.success || !(created.data as any)?.id) {
-        // Close the confirm so the error is visible in the form banner
-        // (it would otherwise sit behind the confirm overlay).
-        setShowPostConfirm(false)
-        setError(created.error ?? "Could not create the batch draft.")
-        return
+      let created: { success: boolean; data?: any; error?: string }
+      if (editDraft) {
+        const updated = await updateBatchDraft(editDraft.id, batchDraftPayload())
+        if (!updated.success) {
+          setShowPostConfirm(false)
+          setError(updated.error ?? "Could not save the batch changes.")
+          return
+        }
+        created = { success: true, data: { id: editDraft.id, batch_no: editDraft.batch_no } }
+      } else {
+        created = await createBatchDraft(batchDraftPayload())
+        if (!created.success || !(created.data as any)?.id) {
+          // Close the confirm so the error is visible in the form banner
+          // (it would otherwise sit behind the confirm overlay).
+          setShowPostConfirm(false)
+          setError(created.error ?? "Could not create the batch draft.")
+          return
+        }
       }
       const posted = await postBatch((created.data as any).id, postToken("batch:post", (created.data as any).id))
       if (!posted.success) {
@@ -305,7 +322,7 @@ export function ProductionBatchDialog({
         open={open}
         onClose={onClose}
         wide
-        title="Execute Production / Cleaning Batch"
+        title={editDraft ? `Edit Production Batch ${editDraft.batch_no ?? ""}`.trim() : "Execute Production / Cleaning Batch"}
         description="Deducts raw input grain and produces clean graded seed & by-products into inventory."
       >
         <form onSubmit={handlePostBatch} className="space-y-4 text-xs">
@@ -361,14 +378,6 @@ export function ProductionBatchDialog({
               </select> <InlineAdd label="Party" fields={PARTY_FIELDS} createAction={async (v) => createParty({ code: v.code, name: v.name, type: v.type || "customer" })} onCreated={async (id) => { const r = await listParties(); if (r.success && Array.isArray(r.data)) { const list = r.data as any[]; setParties(list); } setBatchCustomerId(id); }} /></div>
             </div>
             <div>
-              <label className="block font-medium text-foreground mb-1" htmlFor="batch-order-ref">Order Ref</label>
-              <input id="batch-order-ref" type="text" value={batchOrderRef} onChange={(e) => setBatchOrderRef(e.target.value)} placeholder="Customer order reference" className={inputClass} />
-            </div>
-            <div>
-              <label className="block font-medium text-foreground mb-1" htmlFor="batch-operator">Operator</label>
-              <input id="batch-operator" type="text" value={batchOperatorName} onChange={(e) => setBatchOperatorName(e.target.value)} placeholder="Operator who runs this batch" className={inputClass} />
-            </div>
-            <div>
               <label className="block font-medium text-foreground mb-1" htmlFor="batch-ownership">Stock Owner Pool</label>
               <select id="batch-ownership" value={isCustomerOwned ? "customer" : "company"} onChange={(e) => setIsCustomerOwned(e.target.value === "customer")} className={inputClass}>
                 <option value="company">Company stock</option>
@@ -390,18 +399,6 @@ export function ProductionBatchDialog({
                 </select> <InlineAdd label="Party" fields={PARTY_FIELDS} createAction={async (v) => createParty({ code: v.code, name: v.name, type: v.type || "customer" })} onCreated={async (id) => { const r = await listParties(); if (r.success && Array.isArray(r.data)) { const list = r.data as any[]; setParties(list); } setBatchOwnerPartyId(id); }} /></div>
               </div>
             )}
-          </div>
-
-          <div>
-            <label className="block font-medium text-foreground mb-1" htmlFor="recipe-optional">Recipe (optional)</label>
-            <select id="recipe-optional" value={recipeId} onChange={(e) => handleRecipeSelect(e.target.value)} className={inputClass}>
-              <option value="">No recipe — enter inputs by hand</option>
-              {recipes.map((r: any) => (
-                <option key={r.id} value={r.id}>
-                  {r.code} v{r.version} — {r.name}
-                </option>
-              ))}
-            </select>
           </div>
 
           <div className="p-3 rounded-lg bg-muted border border-border space-y-2">
@@ -546,15 +543,10 @@ export function ProductionBatchDialog({
             <input id="batch-variance-reason" type="text" value={varianceReason} onChange={(e) => setVarianceReason(e.target.value)} placeholder="Required before posting when an input variance exceeds the configured tolerance" className={inputClass} />
           </div>
 
-          <div>
-            <label className="block font-medium text-foreground mb-1" htmlFor="batch-run-notes">Batch Run Notes</label>
-            <input id="batch-run-notes" type="text" value={batchNotes} onChange={(e) => setBatchNotes(e.target.value)} placeholder="Notes, moisture result, screen size" className={inputClass} />
-          </div>
-
           <div className="flex items-center justify-end gap-3 pt-2">
             <button type="button" onClick={() => { onClose(); setBatchFieldErr("") }} className={secondaryButtonClass}>Cancel</button>
             <button type="button" onClick={handleSaveBatchDraft} disabled={isPending} className="px-4 py-2 rounded-lg bg-background border border-border text-foreground text-xs font-bold cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed">
-              <span>{isPending ? "Saving…" : "Save as draft"}</span>
+              <span>{isPending ? "Saving…" : editDraft ? "Save changes" : "Save as draft"}</span>
             </button>
             <button type="submit" disabled={isPending} className={primaryButtonClass}>
               {isPending ? <SubmitSpinner /> : <CheckCircle2 className="h-4 w-4" />}

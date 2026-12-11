@@ -17,7 +17,7 @@
 import * as React from "react"
 import { CheckCircle2 } from "lucide-react"
 import { postToken } from "@/lib/idempotency"
-import { createJobDraft, postJob } from "@/app/actions/machinery"
+import { createJobDraft, postJob, updateJobDraft } from "@/app/actions/machinery"
 import {
   listMachines,
   listParties,
@@ -82,6 +82,7 @@ export function MachineryJobDialog({
   onPosted,
   onDraftSaved,
   onRefresh,
+  editDraft,
 }: {
   open: boolean
   onClose: () => void
@@ -97,6 +98,8 @@ export function MachineryJobDialog({
   onDraftSaved: (notice: string) => void
   /** Called when a draft was created but posting failed, so the page reloads and the draft shows in the list. */
   onRefresh: () => void
+  /** When set, the dialog edits this draft in place instead of creating. */
+  editDraft?: any | null
 }) {
   const [machines, setMachines] = React.useState<Machine[]>(machinesProp)
   const [customers, setCustomers] = React.useState<Party[]>(customersProp)
@@ -106,7 +109,6 @@ export function MachineryJobDialog({
   const [machineId, setMachineId] = React.useState("")
   const [godownId, setGodownId] = React.useState("")
   const [processingType, setProcessingType] = React.useState("Grading & Cleaning")
-  const [operatorName, setOperatorName] = React.useState("")
   const [isCustomerOwned, setIsCustomerOwned] = React.useState(true)
   const [jobLines, setJobLines] = React.useState<MachineryJobLine[]>(DEFAULT_LINES)
   const [wasteWeight, setWasteWeight] = React.useState<number>(0)
@@ -114,7 +116,6 @@ export function MachineryJobDialog({
   const [maundKg, setMaundKg] = React.useState<number>(0)
   const [rateBasis, setRateBasis] = React.useState<RateBasis>("per_50kg")
   const [rate, setRate] = React.useState<number>(85)
-  const [notes, setNotes] = React.useState("")
   const [error, setError] = React.useState("")
   const [fieldErr, setFieldErr] = React.useState("")
   const [isPending, setIsPending] = React.useState(false)
@@ -127,6 +128,48 @@ export function MachineryJobDialog({
   // product). Closing without saving discards edits.
   React.useEffect(() => {
     if (!open) return
+    if (editDraft) {
+      setMachines(machinesProp)
+      setCustomers(customersProp)
+      setProducts(productsProp)
+      setGodowns(godownsProp)
+      setCustomerId(editDraft.customer_id ?? "")
+      setMachineId(editDraft.machine_id ?? "")
+      setGodownId(editDraft.godown_id ?? "")
+      setProcessingType(editDraft.processing_type ?? "Grading & Cleaning")
+      setIsCustomerOwned(!!editDraft.is_customer_owned)
+      const draftLines = Array.isArray(editDraft.machinery_job_lines) && editDraft.machinery_job_lines.length ? editDraft.machinery_job_lines : null
+      setJobLines(draftLines
+        ? draftLines.map((l: any, i: number) => ({
+            key: i + 1,
+            inputProductId: l.input_product_id ?? "",
+            inputQty: Number(l.input_qty_kg) || 0,
+            outputProductId: l.output_product_id ?? "",
+            outputQty: Number(l.output_qty_kg) || 0,
+            byproductProductId: l.byproduct_product_id ?? "",
+            byproductQty: Number(l.byproduct_qty_kg) || 0,
+          }))
+        : [{
+            key: 1,
+            inputProductId: editDraft.input_product_id ?? "",
+            inputQty: Number(editDraft.input_weight_kg) || 0,
+            outputProductId: editDraft.output_product_id ?? "",
+            outputQty: Number(editDraft.output_weight_kg) || 0,
+            byproductProductId: editDraft.byproduct_product_id ?? "",
+            byproductQty: Number(editDraft.byproduct_weight_kg) || 0,
+          }])
+      setWasteWeight(Number(editDraft.waste_weight_kg) || 0)
+      setBagCount(Number(editDraft.bags) || 0)
+      setMaundKg(Number(editDraft.maund_kg) || 0)
+      setRateBasis((editDraft.rate_basis as RateBasis) ?? "per_50kg")
+      setRate(Number(editDraft.rate) || 0)
+      setError("")
+      setFieldErr("")
+      setIsPending(false)
+      setShowConfirm(false)
+      setDraftJob(null)
+      return
+    }
     setMachines(machinesProp)
     setCustomers(customersProp)
     setProducts(productsProp)
@@ -135,7 +178,6 @@ export function MachineryJobDialog({
     setMachineId(machinesProp[0]?.id ?? "")
     setGodownId(godownsProp[0]?.id ?? "")
     setProcessingType("Grading & Cleaning")
-    setOperatorName(machinesProp[0]?.operator_name ?? "Ustad Farooq")
     setIsCustomerOwned(false)
     setJobLines(
       productsProp.length > 0
@@ -154,7 +196,6 @@ export function MachineryJobDialog({
     setMaundKg(40)
     setRateBasis("per_maund")
     setRate(150)
-    setNotes("Standard seed cleaning & pre-grading run")
     setError("")
     setFieldErr("")
     setIsPending(false)
@@ -204,7 +245,6 @@ export function MachineryJobDialog({
     const first = jobLines[0]
     return {
       customerId, machineId, godownId, processingType,
-      operatorName: operatorName || undefined,
       inputProductId: first?.inputProductId ?? "", inputWeightKg: totalInputWeight,
       outputProductId: first?.outputProductId || undefined, outputWeightKg: totalOutputWeight,
       byproductProductId: first?.byproductProductId || undefined, byproductWeightKg: totalByproductWeight,
@@ -216,7 +256,7 @@ export function MachineryJobDialog({
       })),
       bags: bagCount > 0 ? bagCount : undefined,
       maundKg: maundKg > 0 ? maundKg : undefined,
-      rateBasis, rate, isCustomerOwned, notes: notes || undefined,
+      rateBasis, rate, isCustomerOwned,
     }
   }
 
@@ -246,7 +286,6 @@ export function MachineryJobDialog({
       machine_id: machineId,
       machine_name: selectedMach?.name,
       processing_type: processingType,
-      operator_name: operatorName || undefined,
       input_product_id: first?.inputProductId ?? "",
       input_product_name: selectedProd?.name,
       input_weight_kg: totalInputWeight,
@@ -263,7 +302,6 @@ export function MachineryJobDialog({
       is_customer_owned: isCustomerOwned,
       status: "draft",
       payment_status: "unbilled",
-      notes: notes || undefined,
       created_at: new Date().toISOString(),
     })
     setShowConfirm(true)
@@ -281,6 +319,16 @@ export function MachineryJobDialog({
     setError("")
     setIsPending(true)
     try {
+      if (editDraft) {
+        const updated = await updateJobDraft(editDraft.id, jobDraftPayload())
+        if (!updated.success) {
+          setError(updated.error ?? "Could not save the job changes.")
+          return
+        }
+        onDraftSaved(`${editDraft.job_no ?? "Job"} updated — still a draft, post it from the list below.`)
+        onClose()
+        return
+      }
       const created = await createJobDraft(jobDraftPayload())
       if (!created.success || !(created.data as any)?.id) {
         setError(created.error ?? "Could not save the job draft.")
@@ -298,11 +346,22 @@ export function MachineryJobDialog({
     jobGuard.current = true
     setIsPending(true)
     try {
-      const created = await createJobDraft(jobDraftPayload())
-      if (!created.success || !(created.data as any)?.id) {
-        setError(created.error ?? "Could not create the machinery job draft.")
-        setShowConfirm(false)
-        return
+      let created: { success: boolean; data?: any; error?: string }
+      if (editDraft) {
+        const updated = await updateJobDraft(editDraft.id, jobDraftPayload())
+        if (!updated.success) {
+          setError(updated.error ?? "Could not save the job changes.")
+          setShowConfirm(false)
+          return
+        }
+        created = { success: true, data: { id: editDraft.id, job_no: editDraft.job_no } }
+      } else {
+        created = await createJobDraft(jobDraftPayload())
+        if (!created.success || !(created.data as any)?.id) {
+          setError(created.error ?? "Could not create the machinery job draft.")
+          setShowConfirm(false)
+          return
+        }
       }
       const posted = await postJob((created.data as any).id, postToken("machinery:post", (created.data as any).id))
       if (!posted.success) {
@@ -329,7 +388,7 @@ export function MachineryJobDialog({
       <Modal
         open={open}
         onClose={showConfirm ? () => {} : onClose}
-        title="Record Machinery Service Job"
+        title={editDraft ? `Edit Machinery Job ${editDraft.job_no ?? ""}`.trim() : "Record Machinery Service Job"}
         description="Log a grading, cleaning or treatment job. Charge is calculated from the rate basis below."
         wide
       >
@@ -406,16 +465,6 @@ export function MachineryJobDialog({
                   required
                 />
               )}
-            </Field>
-            <Field id="job-operator" label="Operator">
-              <input
-                id="job-operator"
-                type="text"
-                value={operatorName}
-                onChange={(e) => setOperatorName(e.target.value)}
-                placeholder="Operator who runs this job"
-                className={inputClass}
-              />
             </Field>
             <Field id="ownership" label="Ownership">
               <select
@@ -585,17 +634,6 @@ export function MachineryJobDialog({
             </Field>
           </div>
 
-          <Field id="job-notes" label="Notes">
-            <input
-              id="job-notes"
-              type="text"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="Job notes"
-              className={inputClass}
-            />
-          </Field>
-
           <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-between">
             <span className="text-muted-foreground font-medium">Calculated Service Charge:</span>
             <strong className="text-base text-emerald-600 dark:text-emerald-400 font-mono font-bold">
@@ -613,7 +651,7 @@ export function MachineryJobDialog({
               disabled={isPending}
               className="px-4 py-2 rounded-lg bg-background border border-border text-foreground text-xs font-bold cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              <span>{isPending ? "Saving…" : "Save as draft"}</span>
+              <span>{isPending ? "Saving…" : editDraft ? "Save changes" : "Save as draft"}</span>
             </button>
             <button type="submit" disabled={isPending} className={primaryButtonClass}>
               {isPending ? <SubmitSpinner /> : <CheckCircle2 className="h-4 w-4" />}

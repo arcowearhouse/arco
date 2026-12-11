@@ -806,6 +806,31 @@ export async function createPurchase(input: PurchaseInput): Promise<ActionResult
  * creates the payable and nothing else. Idempotent: re-posting an
  * already-posted purchase returns it unchanged.
  */
+/** Hard-deletes a DRAFT purchase (no stock or ledger rows yet). */
+export async function deletePurchaseDraft(id: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    const { data: purchase } = await db.from("purchases").select("id, purchase_no, status").eq("id", id).maybeSingle();
+    if (!purchase) return fail("Purchase not found.");
+    if (purchase.status !== "draft") return fail("Only a draft purchase can be deleted — delete a posted purchase to reverse it instead.");
+    const { error: iError } = await db.from("purchase_items").delete().eq("purchase_id", id);
+    if (iError) return fail(iError.message);
+    const { error: dError } = await db.from("purchases").delete().eq("id", id).eq("status", "draft");
+    if (dError) return fail(dError.message);
+    await logAudit(db, {
+      action: "delete", entityType: "purchases", entityId: id,
+      voucherNo: purchase.purchase_no, before: { status: "draft" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data: { id } };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
 export async function postPurchase(
   id: string,
   opts: { reason?: string } = {},
@@ -1086,6 +1111,31 @@ export async function createPurchaseReturn(input: {
   }
 }
 
+/** Hard-deletes a DRAFT purchase return (no stock or ledger rows yet). */
+export async function deletePurchaseReturnDraft(id: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    const { data: ret } = await db.from("purchase_returns").select("id, return_no, status").eq("id", id).maybeSingle();
+    if (!ret) return fail("Purchase return not found.");
+    if (ret.status !== "draft") return fail("Only a draft purchase return can be deleted.");
+    const { error: iError } = await db.from("purchase_return_items").delete().eq("return_id", id);
+    if (iError) return fail(iError.message);
+    const { error: dError } = await db.from("purchase_returns").delete().eq("id", id).eq("status", "draft");
+    if (dError) return fail(dError.message);
+    await logAudit(db, {
+      action: "delete", entityType: "purchase_returns", entityId: id,
+      voucherNo: ret.return_no, before: { status: "draft" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data: { id } };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
 export async function postPurchaseReturn(id: string): Promise<ActionResult> {
   const { db, error } = await getDb();
   if (!db) return fail(error);
@@ -1298,6 +1348,95 @@ export async function createInvoice(input: {
   }
 }
 
+/** Hard-deletes a DRAFT invoice (no ledger rows written yet). */
+export async function deleteInvoiceDraft(id: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    const { data: inv } = await db.from("customer_invoices").select("id, invoice_no, status").eq("id", id).maybeSingle();
+    if (!inv) return fail("Invoice not found.");
+    if (inv.status !== "draft") return fail("Only a draft invoice can be deleted — delete a posted invoice to reverse it instead.");
+    const { error: lError } = await db.from("invoice_lines").delete().eq("invoice_id", id);
+    if (lError) return fail(lError.message);
+    const { error: dError } = await db.from("customer_invoices").delete().eq("id", id).eq("status", "draft");
+    if (dError) return fail(dError.message);
+    await logAudit(db, {
+      action: "delete", entityType: "customer_invoices", entityId: id,
+      voucherNo: inv.invoice_no, before: { status: "draft" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data: { id } };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/** Rewrites a DRAFT invoice in place (header + lines, total recomputed). */
+export async function updateInvoiceDraft(
+  id: string,
+  input: {
+    customerId: string;
+    date?: string;
+    notes?: string;
+    lines: InvoiceLineInput[];
+  },
+): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    if (!input.customerId) return fail("customerId is required.");
+    if (!input.lines?.length) return fail("At least one invoice line is required.");
+    const { data: inv } = await db.from("customer_invoices").select("id, invoice_no, status").eq("id", id).maybeSingle();
+    if (!inv) return fail("Invoice not found.");
+    if (inv.status !== "draft") return fail("Only a draft invoice can be edited — delete a posted invoice and create a new one instead.");
+    const lines = [];
+    let total = 0;
+    for (const line of input.lines) {
+      const qty = nonNeg(line.quantity ?? 1, "quantity");
+      const price = nonNeg(line.unitPrice, "unitPrice");
+      if (qty === null || price === null) return fail("Line quantities and prices must be >= 0.");
+      if (!line.description?.trim()) return fail("Each invoice line needs a description.");
+      const lineTotal = roundMoney(qty * price);
+      total = roundMoney(total + lineTotal);
+      lines.push({
+        description: line.description.trim(),
+        product_id: line.productId ?? null,
+        quantity: qty, unit_price: price, line_total: lineTotal,
+        source_type: line.sourceType ?? null, source_id: line.sourceId ?? null,
+      });
+    }
+    const { data, error: uError } = await db
+      .from("customer_invoices")
+      .update({
+        customer_id: input.customerId,
+        date: input.date ?? undefined,
+        total_amount: total, balance_amount: total,
+        notes: input.notes ?? null,
+      })
+      .eq("id", id)
+      .eq("status", "draft")
+      .select()
+      .single();
+    if (uError) return fail(uError.message);
+    const { error: delError } = await db.from("invoice_lines").delete().eq("invoice_id", id);
+    if (delError) return fail(delError.message);
+    const { error: lError } = await db.from("invoice_lines").insert(lines.map((l) => ({ ...l, invoice_id: id })));
+    if (lError) return fail(lError.message);
+    await logAudit(db, {
+      action: "update", entityType: "customer_invoices", entityId: id,
+      voucherNo: inv.invoice_no, after: { total_amount: total, status: "draft" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
 export async function postInvoice(id: string, opts: { reason?: string } = {}): Promise<ActionResult> {
   const { db, error } = await getDb();
   if (!db) return fail(error);
@@ -1501,6 +1640,32 @@ async function refreshInvoicePaid(db: Db, invoiceId: string): Promise<void> {
     paid_amount: paid,
     balance_amount: roundMoney(Number(inv.total_amount) - paid),
   }).eq("id", invoiceId);
+}
+
+/** Hard-deletes a DRAFT receipt (allocations removed with it; no
+ * cash or party ledger rows exist until posting). */
+export async function deleteReceiptDraft(id: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    const { data: receipt } = await db.from("customer_receipts").select("id, receipt_no, status").eq("id", id).maybeSingle();
+    if (!receipt) return fail("Receipt not found.");
+    if (receipt.status !== "draft") return fail("Only a draft receipt can be deleted — delete a posted receipt to reverse it instead.");
+    const { error: aError } = await db.from("invoice_allocations").delete().eq("receipt_id", id);
+    if (aError) return fail(aError.message);
+    const { error: dError } = await db.from("customer_receipts").delete().eq("id", id).eq("status", "draft");
+    if (dError) return fail(dError.message);
+    await logAudit(db, {
+      action: "delete", entityType: "customer_receipts", entityId: id,
+      voucherNo: receipt.receipt_no, before: { status: "draft" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data: { id } };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
 }
 
 export async function postReceipt(id: string, opts: { reason?: string } = {}): Promise<ActionResult> {
@@ -2306,6 +2471,30 @@ export async function reverseExpense(id: string, reason: string): Promise<Action
   }
 }
 
+/** Hard-deletes a DRAFT expense (nothing posted to cash or ledgers
+ * yet). Posted expenses are deleted with reverseExpense instead. */
+export async function deleteExpenseDraft(id: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    const { data: exp } = await db.from("expenses").select("id, expense_no, status").eq("id", id).maybeSingle();
+    if (!exp) return fail("Expense not found.");
+    if (exp.status !== "draft") return fail("Only a draft expense can be deleted — delete a posted expense to reverse its cash instead.");
+    const { error: dError } = await db.from("expenses").delete().eq("id", id).eq("status", "draft");
+    if (dError) return fail(dError.message);
+    await logAudit(db, {
+      action: "delete", entityType: "expenses", entityId: id,
+      voucherNo: exp.expense_no, before: { status: "draft" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data: { id } };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
 /**
  * Edit an expense. DRAFT ONLY: a posted expense has already written
  * cash and/or party ledger rows, so changing its amount or account
@@ -2466,6 +2655,93 @@ export async function postTransfer(input: {
       userId: gate.actor.userId, userEmail: gate.actor.email,
     });
     return { success: true, data };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/** Lists cash transfers in a date range, newest first, with account
+ * names and a reversed flag (a reversal entry exists in the cash
+ * ledger for that transfer). */
+export async function listCashTransfers(filters: { from?: string; to?: string } = {}): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireSignedIn(db);
+  if (!gate.ok) return fail(gate.error);
+  try {
+    let query = db.from("cash_transfers").select("*").order("date", { ascending: false });
+    if (filters.from) query = query.gte("date", filters.from);
+    if (filters.to) query = query.lte("date", filters.to);
+    const { data, error: qError } = await query;
+    if (qError) return fail(qError.message);
+    const rows = (data ?? []) as Record<string, unknown>[];
+    const accountIds = [...new Set(rows.flatMap((r) => [r.from_account_id, r.to_account_id]).filter(Boolean))] as string[];
+    const { data: accounts } = accountIds.length
+      ? await db.from("cash_accounts").select("id, name, code").in("id", accountIds)
+      : { data: [] as { id: string; name: string; code: string }[] };
+    const accountName = new Map(((accounts ?? []) as { id: string; name: string }[]).map((a) => [a.id, a.name]));
+    const transferIds = rows.map((r) => r.id as string);
+    const { data: reversals } = transferIds.length
+      ? await db.from("cash_ledger").select("voucher_id").eq("voucher_type", "transfer_reversal").in("voucher_id", transferIds)
+      : { data: [] as { voucher_id: string }[] };
+    const reversedIds = new Set(((reversals ?? []) as { voucher_id: string }[]).map((r) => r.voucher_id));
+    return {
+      success: true,
+      data: rows.map((r) => ({
+        ...r,
+        from_account_name: accountName.get(r.from_account_id as string) ?? r.from_account_id,
+        to_account_name: accountName.get(r.to_account_id as string) ?? r.to_account_id,
+        reversed: reversedIds.has(r.id as string),
+      })),
+    };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/** Deletes a cash transfer by posting the opposite cash entries, so
+ * both account balances return to what they were. The original
+ * transfer row stays for audit; a second delete is refused. */
+export async function reverseCashTransfer(id: string, reason: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  if (!reason?.trim()) return fail("A reason is mandatory to delete a cash transfer.");
+  try {
+    const { data: transfer } = await db.from("cash_transfers").select("*").eq("id", id).maybeSingle();
+    if (!transfer) return fail("Transfer not found.");
+    const { data: existingReversal } = await db
+      .from("cash_ledger")
+      .select("id")
+      .eq("voucher_type", "transfer_reversal")
+      .eq("voucher_id", id)
+      .limit(1);
+    if ((existingReversal ?? []).length > 0) return fail("This transfer has already been deleted (reversed).");
+    const { data: from } = await db.from("cash_accounts").select("*").eq("id", transfer.from_account_id).maybeSingle();
+    const { data: to } = await db.from("cash_accounts").select("*").eq("id", transfer.to_account_id).maybeSingle();
+    if (!from || !to) return fail("Both transfer accounts must exist.");
+    const amount = roundMoney(Number(transfer.amount) || 0);
+    const date = new Date().toISOString();
+    await cashEntry(db, {
+      date, voucherType: "transfer_reversal", voucherId: transfer.id, voucherNo: `${transfer.transfer_no}-R`,
+      account: from.account_kind, cashAccountId: from.id, debit: amount, credit: 0,
+      description: `Transfer reversal: ${reason.trim()}`, settlementKind: "transfer", lineNo: 0,
+      userId: gate.actor.userId,
+    });
+    await cashEntry(db, {
+      date, voucherType: "transfer_reversal", voucherId: transfer.id, voucherNo: `${transfer.transfer_no}-R`,
+      account: to.account_kind, cashAccountId: to.id, debit: 0, credit: amount,
+      description: `Transfer reversal: ${reason.trim()}`, settlementKind: "transfer", lineNo: 1,
+      userId: gate.actor.userId,
+    });
+    await logAudit(db, {
+      action: "reverse", entityType: "cash_transfers", entityId: id,
+      voucherNo: transfer.transfer_no, after: { reversed: true, amount },
+      reason: reason.trim(),
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data: { ...transfer, reversed: true } };
   } catch (err) {
     return fail(errMsg(err));
   }
@@ -2780,6 +3056,57 @@ export async function createPartyAdjustment(input: {
         delta, entryType: "adjustment", reason: input.reason.trim(), date,
       },
     };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/** Deletes a party adjustment by posting the opposite ledger entry,
+ * so the party balance returns to what it was. Refused when the
+ * adjustment was already reversed. */
+export async function reversePartyAdjustment(input: {
+  partyId: string;
+  voucherNo: string;
+  reason: string;
+}): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  if (!input.partyId || !input.voucherNo) return fail("partyId and voucherNo are required.");
+  if (!input.reason?.trim()) return fail("A reason is mandatory to delete a party adjustment.");
+  try {
+    const { data: original } = await db
+      .from("party_ledger")
+      .select("*")
+      .eq("party_id", input.partyId)
+      .eq("voucher_type", "adjustment")
+      .eq("voucher_no", input.voucherNo)
+      .maybeSingle();
+    if (!original) return fail("Party adjustment not found.");
+    const { data: existingReversal } = await db
+      .from("party_ledger")
+      .select("id")
+      .eq("party_id", input.partyId)
+      .eq("voucher_type", "adjustment_reversal")
+      .eq("voucher_no", `${input.voucherNo}-R`)
+      .limit(1);
+    if ((existingReversal ?? []).length > 0) return fail("This adjustment has already been deleted (reversed).");
+    const originalDelta = roundMoney((Number(original.debit) || 0) - (Number(original.credit) || 0));
+    await partyEntry(db, {
+      partyId: input.partyId, date: new Date().toISOString(), entryType: "reversal",
+      voucherType: "adjustment_reversal", voucherId: input.voucherNo, voucherNo: `${input.voucherNo}-R`,
+      delta: -originalDelta,
+      notes: `Party adjustment reversal: ${input.reason.trim()}`,
+      userId: gate.actor.userId,
+    });
+    await logAudit(db, {
+      action: "reverse", entityType: "party_adjustments", entityId: input.voucherNo,
+      voucherNo: input.voucherNo, after: { reversed: true, delta: -originalDelta },
+      reason: input.reason.trim(),
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data: { voucherNo: input.voucherNo, reversed: true } };
   } catch (err) {
     return fail(errMsg(err));
   }
@@ -3180,6 +3507,74 @@ export async function listOpeningBalances(): Promise<ActionResult> {
   const { data, error: qError } = await db.from("opening_balances").select("*").order("created_at", { ascending: false });
   if (qError) return fail(qError.message);
   return { success: true, data };
+}
+
+/** Edits an opening balance (amount / quantity / date / note).
+ * Stock-kind openings are edited from the Stock page instead, where
+ * the negative-pool guard lives. */
+export async function updateOpeningBalance(input: {
+  id: string;
+  amount?: number;
+  quantity?: number;
+  asOf?: string;
+  sourceNote?: string;
+}): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  if (!input.id) return fail("id is required.");
+  try {
+    const { data: existing } = await db.from("opening_balances").select("*").eq("id", input.id).maybeSingle();
+    if (!existing) return fail("Opening balance not found.");
+    if (existing.balance_kind === "stock") {
+      return fail("Stock openings are edited from the Stock page (Opening Stock list), where the stock guard applies.");
+    }
+    const patch: Record<string, unknown> = {};
+    if (input.amount !== undefined) patch.amount = roundMoney(input.amount);
+    if (input.quantity !== undefined) patch.quantity = roundMoney(input.quantity);
+    if (input.asOf !== undefined) patch.as_of = input.asOf;
+    if (input.sourceNote !== undefined) patch.source_note = input.sourceNote;
+    if (!Object.keys(patch).length) return fail("Nothing to update.");
+    const { data, error: uError } = await db.from("opening_balances").update(patch).eq("id", input.id).select().single();
+    if (uError) return fail(uError.message);
+    await logAudit(db, {
+      action: "update", entityType: "opening_balances", entityId: input.id,
+      before: { amount: existing.amount, quantity: existing.quantity, as_of: existing.as_of },
+      after: patch,
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/** Deletes an opening balance. Stock-kind openings are deleted from
+ * the Stock page instead, where the negative-pool guard lives. */
+export async function deleteOpeningBalance(id: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  if (!id) return fail("id is required.");
+  try {
+    const { data: existing } = await db.from("opening_balances").select("*").eq("id", id).maybeSingle();
+    if (!existing) return fail("Opening balance not found.");
+    if (existing.balance_kind === "stock") {
+      return fail("Stock openings are deleted from the Stock page (Opening Stock list), where the stock guard applies.");
+    }
+    const { error: dError } = await db.from("opening_balances").delete().eq("id", id);
+    if (dError) return fail(dError.message);
+    await logAudit(db, {
+      action: "delete", entityType: "opening_balances", entityId: id,
+      before: { balance_kind: existing.balance_kind, entity_key: existing.entity_key, amount: existing.amount },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    return { success: true, data: { id } };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
 }
 
 // Keep AppRole import used for future allow-list extension points.

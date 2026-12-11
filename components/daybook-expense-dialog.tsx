@@ -15,7 +15,6 @@ import * as React from "react"
 import { CheckCircle2 } from "lucide-react"
 import { submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 import { createExpense, postExpense } from "@/app/actions/finance"
-import { AttachmentFields } from "@/components/attachment-fields"
 import type { ExpenseVoucher } from "@/lib/types/database"
 import { formatCurrency } from "@/lib/utils"
 import { ConfirmDialog, SubmitSpinner, isPositive } from "@/components/erp-ui"
@@ -64,10 +63,7 @@ export function DaybookExpenseDialog({
   const [payee, setPayee] = React.useState("")
   const [amount, setAmount] = React.useState<number>(15000)
   const [paymentMethod, setPaymentMethod] = React.useState<"cash" | "bank">("cash")
-  const [location, setLocation] = React.useState("")
   const [description, setDescription] = React.useState("")
-  const [attachmentUrl, setAttachmentUrl] = React.useState("")
-  const [attachmentNote, setAttachmentNote] = React.useState("")
   const [expSettlement, setExpSettlement] = React.useState<"paid" | "credit">("paid")
   const [expVendorId, setExpVendorId] = React.useState("")
   const [expCashAccountId, setExpCashAccountId] = React.useState("")
@@ -93,10 +89,7 @@ export function DaybookExpenseDialog({
     setPayee("")
     setAmount(15000)
     setPaymentMethod("cash")
-    setLocation("")
     setDescription("")
-    setAttachmentUrl("")
-    setAttachmentNote("")
     setExpSettlement("paid")
     setExpVendorId("")
     const first = cashAccounts.find((a) => a.account_kind === "cash")
@@ -120,9 +113,7 @@ export function DaybookExpenseDialog({
 
   const expensePayload = () => ({
     categoryName, categoryId: expCategoryId || undefined, payee: payee.trim(), amount, paymentMethod,
-    location: location.trim() || undefined,
     description: description.trim(), settlement: expSettlement,
-    attachmentUrl: attachmentUrl || undefined, attachmentNote: attachmentNote || undefined,
     vendorId: expSettlement === "credit" ? expVendorId : undefined,
     cashAccountId: expSettlement === "paid" ? expCashAccountId : undefined,
     clientToken: submissionToken(expenseTokenRef, "expense"),
@@ -244,16 +235,6 @@ export function DaybookExpenseDialog({
             )}
           </Field>
 
-          <Field id="expense-location" label="Location (optional)">
-            <input
-              id="expense-location"
-              type="text"
-              value={location}
-              onChange={(e) => setLocation(e.target.value)}
-              placeholder="e.g. Main godown, site, market"
-              className={inputClass}
-            />
-          </Field>
 
           <Field id="payee-vendor-name" label="Payee / Vendor Name" required>
             <input
@@ -349,7 +330,6 @@ export function DaybookExpenseDialog({
             />
           </Field>
 
-          <AttachmentFields url={attachmentUrl} note={attachmentNote} onUrlChange={setAttachmentUrl} onNoteChange={setAttachmentNote} idPrefix="expense" />
 
           <div className="flex items-center justify-end gap-3 pt-2">
             <button type="button" onClick={onClose} className={secondaryButtonClass}>

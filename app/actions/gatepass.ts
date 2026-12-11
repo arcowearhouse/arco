@@ -489,6 +489,119 @@ export async function createGatePassDraft(input: {
   }
 }
 
+// ---------------- Draft edit / delete ----------------
+/** Hard-deletes a DRAFT gate pass (no stock has moved yet). Posted
+ * passes are removed with reverseGatePass instead. */
+export async function deleteGatePassDraft(id: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: existing } = await supabase.from("gate_passes").select("id, pass_no, status").eq("id", id).maybeSingle();
+    if (!existing) return fail("Gate pass not found");
+    if (existing.status !== "draft") return fail("Only a draft gate pass can be deleted — delete a posted pass to reverse its stock instead");
+    const { error: itemsError } = await supabase.from("gate_pass_items").delete().eq("gate_pass_id", id);
+    if (itemsError) return fail(itemsError.message);
+    const { error } = await supabase.from("gate_passes").delete().eq("id", id).eq("status", "draft");
+    if (error) return fail(error.message);
+    await logAudit(supabase, {
+      action: "delete",
+      entityType: "gate_passes",
+      entityId: id,
+      voucherNo: existing.pass_no,
+      before: { status: "draft" },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateGatepass();
+    return ok({ id });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/** Rewrites a DRAFT gate pass in place (header + lines). No stock has
+ * moved for a draft, so there is nothing to reverse. */
+export async function updateGatePassDraft(
+  id: string,
+  input: {
+    customerId: string;
+    godownId: string;
+    destination?: string;
+    notes?: string;
+    items: {
+      productId: string;
+      bags: number;
+      netWeightKg: number;
+      grossWeightKg?: number;
+      remarks?: string;
+      partyId?: string;
+      packagingTypeId?: string;
+    }[];
+  },
+): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    if (!input?.customerId || !input?.godownId) return fail("customerId and godownId are required");
+    if (!input.items?.length) return fail("At least one item line is required");
+    for (const item of input.items) {
+      if (!item.productId) return fail("Every item needs a productId");
+      if (item.bags < 0 || item.netWeightKg <= 0) return fail("Item bags must be >= 0 and net weight must be > 0");
+    }
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: existing } = await supabase.from("gate_passes").select("id, pass_no, status").eq("id", id).maybeSingle();
+    if (!existing) return fail("Gate pass not found");
+    if (existing.status !== "draft") return fail("Only a draft gate pass can be edited — delete a posted pass and issue a new one instead");
+    const totalBags = input.items.reduce((s, i) => s + i.bags, 0);
+    const totalWeight = roundWeight(input.items.reduce((s, i) => s + i.netWeightKg, 0));
+    const { data: pass, error } = await supabase
+      .from("gate_passes")
+      .update({
+        customer_id: input.customerId,
+        godown_id: input.godownId,
+        destination: input.destination ?? null,
+        notes: input.notes ?? null,
+        total_bags: totalBags,
+        total_weight_kg: totalWeight,
+      })
+      .eq("id", id)
+      .eq("status", "draft")
+      .select()
+      .single();
+    if (error) return fail(error.message);
+    const { error: delError } = await supabase.from("gate_pass_items").delete().eq("gate_pass_id", id);
+    if (delError) return fail(delError.message);
+    const lines = input.items.map((item) => ({
+      gate_pass_id: id,
+      product_id: item.productId,
+      bags_count: item.bags,
+      net_weight_kg: roundWeight(item.netWeightKg),
+      gross_weight_kg: roundWeight(item.grossWeightKg ?? item.netWeightKg),
+      remarks: item.remarks ?? null,
+      party_id: item.partyId ?? null,
+      packaging_type_id: item.packagingTypeId ?? null,
+    }));
+    const { error: iError } = await supabase.from("gate_pass_items").insert(lines);
+    if (iError) return fail(iError.message);
+    await logAudit(supabase, {
+      action: "update",
+      entityType: "gate_passes",
+      entityId: id,
+      voucherNo: existing.pass_no,
+      after: { total_bags: totalBags, total_weight_kg: totalWeight },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateGatepass();
+    return ok({ ...pass, items: lines });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
 // ---------------- Post ----------------
 export async function postGatePass(id: string, clientToken?: string): Promise<ActionResult> {
   try {

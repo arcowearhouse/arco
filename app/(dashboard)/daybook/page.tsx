@@ -15,7 +15,7 @@ import {
   CheckCircle2,
   CreditCard,
 } from "lucide-react"
-import { getDaybook, listExpenses, postExpense, reverseExpense, listCashAccounts, postTransfer, listExpenseCategories, getDaybookInitData } from "@/app/actions/finance"
+import { getDaybook, listExpenses, postExpense, reverseExpense, deleteExpenseDraft, listCashAccounts, postTransfer, listCashTransfers, reverseCashTransfer, listExpenseCategories, getDaybookInitData } from "@/app/actions/finance"
 import { listParties } from "@/app/actions/masters"
 import { ExpenseVoucher } from "@/lib/types/database"
 import { AttachmentLink } from "@/components/attachment-fields"
@@ -24,7 +24,10 @@ import {
   AlertBanner,
   EmptyState,
   ReversalDialog,
+  ConfirmDialog,
 } from "@/components/erp-ui"
+import { exportReportToCsv, exportToExcel } from "@/lib/export-utils"
+import { logExport } from "@/app/actions/audit-log"
 import { DaybookExpenseDialog } from "@/components/daybook-expense-dialog"
 import { DaybookExpenseEditDialog } from "@/components/daybook-expense-edit-dialog"
 import { ExpenseVoucherPrint } from "@/components/print/expense-voucher-print"
@@ -42,9 +45,10 @@ const ExpenseRow = React.memo(function ExpenseRow(props: {
   onPost: (row: any) => void
   onEdit: (row: any) => void
   onReverse: (row: any) => void
+  onDelete: (row: any) => void
 }) {
-  const { expense: e, onPost, onEdit, onReverse } = props
-  return (<tr><td className="py-2 font-mono font-bold">{e.expense_no}</td><td className="py-2 text-muted-foreground">{formatDate(e.date)}</td><td className="py-2">{e.category_name}</td><td className="py-2">{e.payee}{(e as any).attachment_url ? (<div><AttachmentLink url={(e as any).attachment_url} note={(e as any).attachment_note} /></div>) : null}</td><td className="py-2 text-muted-foreground">{e.location || "—"}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(e.amount || 0))}</td><td className="py-2 text-center">{e.status}{e.settlement ? ` (${e.settlement})` : ""}{e.status === "draft" && (<><button type="button" onClick={() => onPost(e)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button><button type="button" onClick={() => onEdit(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button></>)} {e.status === "posted" && (<button type="button" onClick={() => onReverse(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Reverse</button>)}</td></tr>)
+  const { expense: e, onPost, onEdit, onReverse, onDelete } = props
+  return (<tr><td className="py-2 font-mono font-bold">{e.expense_no}</td><td className="py-2 text-muted-foreground">{formatDate(e.date)}</td><td className="py-2">{e.category_name}</td><td className="py-2">{e.payee}{(e as any).attachment_url ? (<div><AttachmentLink url={(e as any).attachment_url} note={(e as any).attachment_note} /></div>) : null}</td><td className="py-2 text-muted-foreground">{e.location || "—"}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(e.amount || 0))}</td><td className="py-2 text-center">{e.status}{e.settlement ? ` (${e.settlement})` : ""}{e.status === "draft" && (<><button type="button" onClick={() => onPost(e)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button><button type="button" onClick={() => onEdit(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button><button type="button" onClick={() => onDelete(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button></>)} {e.status === "posted" && (<button type="button" onClick={() => onReverse(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}</td></tr>)
 })
 
 export default function DaybookPage() {
@@ -65,6 +69,12 @@ export default function DaybookPage() {
   const [fromDate, setFromDate] = React.useState("")
   const [toDate, setToDate] = React.useState("")
   const [expReverseTarget, setExpReverseTarget] = React.useState<any | null>(null)
+  const [expDeleteTarget, setExpDeleteTarget] = React.useState<any | null>(null)
+  const [expDeleting, setExpDeleting] = React.useState(false)
+  const [transfers, setTransfers] = React.useState<any[]>([])
+  const [trReverseTarget, setTrReverseTarget] = React.useState<any | null>(null)
+  const [trReversing, setTrReversing] = React.useState(false)
+  const [exportPending, setExportPending] = React.useState(false)
   const [expReversing, setExpReversing] = React.useState(false)
   const [editTarget, setEditTarget] = React.useState<any | null>(null)
 
@@ -131,6 +141,8 @@ export default function DaybookPage() {
       setExpenses(Array.isArray(ex) ? ex : ((ex as any)?.rows ?? []))
       setTotalExpenses(Array.isArray(ex) ? ex.length : Number((ex as any)?.total ?? 0))
       setExpenseCategories(Array.isArray(ec) ? ec : [])
+      const trRes = await listCashTransfers({ from: fromDate, to: toDate })
+      if (trRes.success && Array.isArray(trRes.data)) setTransfers(trRes.data)
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "Could not load daybook data.")
     } finally {
@@ -192,10 +204,82 @@ export default function DaybookPage() {
     try {
       const res = await reverseExpense(expReverseTarget.id, `${reasonCode}: ${reason}`)
       if (!res.success) { setFormError(res.error ?? "Could not reverse the expense."); return }
-      setFormNotice(`Expense ${expReverseTarget.expense_no} reversed.`)
+      setFormNotice(`Expense ${expReverseTarget.expense_no} deleted — its cash effect has been reversed.`)
       setExpReverseTarget(null)
       await loadData()
     } finally { setExpReversing(false) }
+  }
+
+  const handleExpenseDelete = async () => {
+    if (!expDeleteTarget || expDeleting) return
+    setExpDeleting(true)
+    try {
+      const res = await deleteExpenseDraft(expDeleteTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the expense draft."); setExpDeleteTarget(null); return }
+      setFormNotice(`Expense draft ${expDeleteTarget.expense_no} deleted.`)
+      setExpDeleteTarget(null)
+      await loadData()
+    } finally { setExpDeleting(false) }
+  }
+
+  const handleTransferReverse = async (reasonCode: string, reason: string) => {
+    if (!trReverseTarget || trReversing) return
+    setTrReversing(true)
+    try {
+      const res = await reverseCashTransfer(trReverseTarget.id, `${reasonCode}: ${reason}`)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the transfer."); return }
+      setFormNotice(`Transfer ${trReverseTarget.transfer_no} deleted — both account balances restored.`)
+      setTrReverseTarget(null)
+      await loadData()
+    } finally { setTrReversing(false) }
+  }
+
+  const handleExpensesExport = async (format: "csv" | "xlsx") => {
+    if (exportPending) return
+    setExportPending(true)
+    try {
+      const rows = expenses.map((e: any) => ({
+        expense_no: e.expense_no, date: String(e.date ?? "").slice(0, 10), category: e.category_name ?? "",
+        payee: e.payee ?? "", amount_pkr: Number(e.amount) || 0, status: e.status ?? "",
+        settlement: e.settlement ?? "", particulars: e.particulars ?? e.description ?? "",
+      }))
+      const columns = [
+        { key: "expense_no", label: "Expense No" }, { key: "date", label: "Date" },
+        { key: "category", label: "Category" }, { key: "payee", label: "Payee / Vendor" },
+        { key: "amount_pkr", label: "Amount (PKR)" }, { key: "status", label: "Status" },
+        { key: "settlement", label: "Settlement" }, { key: "particulars", label: "Particulars" },
+      ]
+      const options = { title: `Operational Expenses ${fromDate} to ${toDate}`, totals: { amount_pkr: rows.reduce((a, r) => a + r.amount_pkr, 0) } }
+      const ok = format === "csv"
+        ? exportReportToCsv(rows, "operational_expenses", columns as any, options as any)
+        : await exportToExcel(rows, "operational_expenses", columns as any, options as any)
+      if (ok) void logExport({ report: "daybook_expenses", format })
+    } finally { setExportPending(false) }
+  }
+
+  const handleDaybookExport = async (format: "csv" | "xlsx") => {
+    if (exportPending) return
+    setExportPending(true)
+    try {
+      const res = await getDaybook({ from: fromDate, to: toDate })
+      if (!res.success) { setFormError(res.error ?? "Could not load daybook entries for export."); return }
+      const entries = ((res.data as any)?.entries ?? []) as any[]
+      const rows = entries.map((e: any) => ({
+        date: String(e.date ?? "").slice(0, 10), voucher_no: e.voucher_no ?? "", type: e.voucher_type ?? "",
+        account: e.account_label ?? e.account ?? "", description: e.description ?? "",
+        in_pkr: Number(e.debit) || 0, out_pkr: Number(e.credit) || 0, balance_pkr: Number(e.running_balance) || 0,
+      }))
+      const columns = [
+        { key: "date", label: "Date" }, { key: "voucher_no", label: "Voucher" }, { key: "type", label: "Type" },
+        { key: "account", label: "Account" }, { key: "description", label: "Description" },
+        { key: "in_pkr", label: "In (PKR)" }, { key: "out_pkr", label: "Out (PKR)" }, { key: "balance_pkr", label: "Balance (PKR)" },
+      ]
+      const options = { title: `Daybook ${fromDate} to ${toDate}`, totals: { in_pkr: rows.reduce((a, r) => a + r.in_pkr, 0), out_pkr: rows.reduce((a, r) => a + r.out_pkr, 0) } }
+      const ok = format === "csv"
+        ? exportReportToCsv(rows, "daybook", columns as any, options as any)
+        : await exportToExcel(rows, "daybook", columns as any, options as any)
+      if (ok) void logExport({ report: "daybook_entries", format })
+    } finally { setExportPending(false) }
   }
 
   if (isLoading) return <DaybookSkeleton />
@@ -214,7 +298,11 @@ export default function DaybookPage() {
           </h1>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button type="button" disabled={exportPending} onClick={() => void handleDaybookExport("xlsx")} className="px-3 py-2 rounded-lg bg-card border border-border text-xs font-semibold cursor-pointer disabled:opacity-60">{exportPending ? "Exporting…" : "Daybook Sheet (Excel)"}</button>
+          <button type="button" disabled={exportPending} onClick={() => void handleDaybookExport("csv")} className="px-3 py-2 rounded-lg bg-card border border-border text-xs font-semibold cursor-pointer disabled:opacity-60">Daybook CSV</button>
+          <button type="button" disabled={exportPending} onClick={() => void handleExpensesExport("xlsx")} className="px-3 py-2 rounded-lg bg-card border border-border text-xs font-semibold cursor-pointer disabled:opacity-60">Expenses Sheet (Excel)</button>
+          <button type="button" disabled={exportPending} onClick={() => void handleExpensesExport("csv")} className="px-3 py-2 rounded-lg bg-card border border-border text-xs font-semibold cursor-pointer disabled:opacity-60">Expenses CSV</button>
           <button
             type="button"
             onClick={() => setIsExpenseModalOpen(true)}
@@ -313,12 +401,22 @@ export default function DaybookPage() {
       </div>
       <div className="expensive-card p-5">
         <div className="mb-3">
+          <h2 className="text-sm font-bold text-foreground">Cash transfers in range</h2>
+        </div>
+        <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Transfer</th><th className="pb-2">Date</th><th className="pb-2">From</th><th className="pb-2">To</th><th className="pb-2 text-right">Amount</th><th className="pb-2 text-center">Status / Actions</th></tr></thead>
+          <tbody className="divide-y divide-border">
+            {transfers.length === 0 && <tr><td colSpan={6} className="py-4"><EmptyState title="No cash transfers in this range" hint="Post a transfer above and it will appear here." /></td></tr>}
+            {transfers.map((t: any) => (<tr key={t.id}><td className="py-2 font-mono font-bold">{t.transfer_no}</td><td className="py-2 text-muted-foreground">{formatDate(t.date)}</td><td className="py-2">{t.from_account_name}</td><td className="py-2">{t.to_account_name}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(t.amount || 0))}</td><td className="py-2 text-center">{t.reversed ? "Deleted (reversed)" : "Posted"}{!t.reversed && (<button type="button" onClick={() => setTrReverseTarget(t)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}</td></tr>))}
+          </tbody></table></div>
+      </div>
+      <div className="expensive-card p-5">
+        <div className="mb-3">
           <h2 className="text-sm font-bold text-foreground">Expenses in range</h2>
         </div>
         <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Expense</th><th className="pb-2">Date</th><th className="pb-2">Category</th><th className="pb-2">Payee</th><th className="pb-2">Location</th><th className="pb-2 text-right">Amount</th><th className="pb-2 text-center">Status / Actions</th></tr></thead>
           <tbody className="divide-y divide-border">
             {expenses.length === 0 && <tr><td colSpan={7} className="py-4"><EmptyState title="No expenses in this range" hint="An expense records money spent running the godown — fuel, repairs, wages. Record one with New Expense; posted expenses appear here and reduce cash." actionLabel="Record Expense" onAction={() => setIsExpenseModalOpen(true)} /></td></tr>}
-            {expenses.map((e: any) => (<ExpenseRow key={e.id} expense={e} onPost={handlePostExpenseDraft} onEdit={setEditTarget} onReverse={setExpReverseTarget} />))}
+            {expenses.map((e: any) => (<ExpenseRow key={e.id} expense={e} onPost={handlePostExpenseDraft} onEdit={setEditTarget} onReverse={setExpReverseTarget} onDelete={setExpDeleteTarget} />))}
           </tbody></table>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span>Showing {expenses.length === 0 ? 0 : (expensePage - 1) * expensePageSize + 1}–{(expensePage - 1) * expensePageSize + expenses.length} of {totalExpenses} expenses</span>
@@ -367,6 +465,8 @@ export default function DaybookPage() {
         </div>
       )}
       <ReversalDialog open={!!expReverseTarget} voucherLabel={expReverseTarget?.expense_no ?? ""} pending={expReversing} onConfirm={handleExpenseReverse} onCancel={() => setExpReverseTarget(null)} />
+      <ConfirmDialog open={!!expDeleteTarget} title="Delete this expense draft?" description="This draft has not reduced any cash yet. Deleting it removes the entry completely." confirmLabel="Delete Draft" pending={expDeleting} onConfirm={() => void handleExpenseDelete()} onCancel={() => setExpDeleteTarget(null)} />
+      <ReversalDialog open={!!trReverseTarget} voucherLabel={trReverseTarget?.transfer_no ?? ""} pending={trReversing} onConfirm={handleTransferReverse} onCancel={() => setTrReverseTarget(null)} />
     </div>
   )
 }

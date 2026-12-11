@@ -499,6 +499,192 @@ export async function createInwardDraft(input: {
   }
 }
 
+// ---------------- Draft edit / delete ----------------
+/** Hard-deletes a DRAFT inward voucher (no stock has moved yet). */
+export async function deleteInwardDraft(id: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: existing } = await supabase.from("incoming_goods").select("id, voucher_no, status").eq("id", id).maybeSingle();
+    if (!existing) return fail("Inward voucher not found");
+    if (existing.status !== "draft") return fail("Only a draft inward voucher can be deleted — delete a posted voucher to reverse its stock instead");
+    const { error: itemsError } = await supabase.from("incoming_goods_items").delete().eq("incoming_id", id);
+    if (itemsError) return fail(itemsError.message);
+    const { error } = await supabase.from("incoming_goods").delete().eq("id", id).eq("status", "draft");
+    if (error) return fail(error.message);
+    await logAudit(supabase, {
+      action: "delete",
+      entityType: "incoming_goods",
+      entityId: id,
+      voucherNo: existing.voucher_no,
+      before: { status: "draft" },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateInward();
+    return ok({ id });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/** Rewrites a DRAFT inward voucher in place (header + lines, totals
+ * recomputed with the same line builder as creation). */
+export async function updateInwardDraft(
+  id: string,
+  input: {
+    partyId: string;
+    godownId: string;
+    biltyNo?: string;
+    vehicleNo?: string;
+    driverName?: string;
+    driverPhone?: string;
+    transportCompany?: string;
+    notes?: string;
+    receivedBy?: string;
+    byHand?: boolean;
+    nature?: string;
+    vehicleExpensePkr?: number;
+    isCustomerOwned?: boolean;
+    ownerPartyId?: string;
+    items: InwardItemInput[];
+  },
+): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    if (!input?.partyId || !input?.godownId) return fail("partyId and godownId are required");
+    if (!input.items?.length) return fail("At least one item line is required");
+    if (
+      input.vehicleExpensePkr !== undefined &&
+      input.vehicleExpensePkr !== null &&
+      (!Number.isFinite(input.vehicleExpensePkr) || input.vehicleExpensePkr < 0)
+    ) {
+      return fail("Vehicle expense cannot be negative.");
+    }
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: existing } = await supabase.from("incoming_goods").select("id, voucher_no, status").eq("id", id).maybeSingle();
+    if (!existing) return fail("Inward voucher not found");
+    if (existing.status !== "draft") return fail("Only a draft inward voucher can be edited — delete a posted voucher and record a new one instead");
+    const productIds = [...new Set(input.items.map((i) => i.productId))];
+    const { data: prodRows, error: prodError } = await supabase
+      .from("products")
+      .select("id, is_active")
+      .in("id", productIds);
+    if (prodError) return fail(prodError.message);
+    for (const pid of productIds) {
+      const row = (prodRows ?? []).find((p: { id: string }) => p.id === pid) as
+        | { is_active?: boolean }
+        | undefined;
+      if (!row) return fail(`Product ${pid} was not found.`);
+      if (row.is_active === false) return fail("An inactive product cannot be received. Reactivate it in Masters first.");
+    }
+    const lines = input.items.map((item) => {
+      if (!item.productId) throw new Error("Every item needs a productId");
+      if (item.bags < 0 || item.grossWeightKg <= 0) {
+        throw new Error("Item bags must be >= 0 and gross weight must be > 0");
+      }
+      const tareTotal =
+        item.tarePerBagKg !== undefined && item.tarePerBagKg !== null
+          ? roundWeight(item.bags * item.tarePerBagKg)
+          : roundWeight(item.tareWeightKg ?? 0);
+      const net =
+        item.tarePerBagKg !== undefined && item.tarePerBagKg !== null
+          ? netWeight(item.grossWeightKg, item.bags, item.tarePerBagKg)
+          : roundWeight(item.grossWeightKg - tareTotal);
+      if (net < 0) throw new Error("Item net weight would be negative");
+      const rate = item.ratePerUnit ?? 0;
+      return {
+        product_id: item.productId,
+        bags_count: item.bags,
+        gross_weight_kg: roundWeight(item.grossWeightKg),
+        tare_weight_kg: tareTotal,
+        net_weight_kg: net,
+        rate_per_unit: rate,
+        total_value: roundMoney(rate * net),
+        lot_no: item.lotNo?.trim() ? item.lotNo.trim() : null,
+      };
+    });
+    const totalBags = lines.reduce((s, l) => s + l.bags_count, 0);
+    const totalNet = roundWeight(lines.reduce((s, l) => s + l.net_weight_kg, 0));
+    const totalValue = roundMoney(lines.reduce((s, l) => s + l.total_value, 0));
+    const headerPatch: Record<string, unknown> = {
+      party_id: input.partyId,
+      godown_id: input.godownId,
+      bilty_no: input.biltyNo?.trim() || null,
+      vehicle_no: input.vehicleNo ?? null,
+      driver_name: input.driverName ?? null,
+      driver_phone: input.driverPhone ?? null,
+      transport_company: input.transportCompany ?? null,
+      total_bags: totalBags,
+      total_net_weight_kg: totalNet,
+      total_value: totalValue,
+      notes: input.notes ?? null,
+      is_customer_owned: input.isCustomerOwned ?? false,
+      owner_party_id: input.ownerPartyId ?? null,
+      received_by: input.receivedBy?.trim() ? input.receivedBy.trim() : null,
+      by_hand: input.byHand ?? false,
+      nature: input.nature?.trim() ? input.nature.trim() : null,
+      vehicle_expense_pkr:
+        input.vehicleExpensePkr === undefined || input.vehicleExpensePkr === null
+          ? null
+          : roundMoney(input.vehicleExpensePkr),
+    };
+    let { data: header, error: hError } = await supabase
+      .from("incoming_goods")
+      .update(headerPatch)
+      .eq("id", id)
+      .eq("status", "draft")
+      .select()
+      .single();
+    if (hError && /column .* does not exist|could not find the '.*' column.*in the schema cache|schema cache/i.test(hError.message)) {
+      const { vehicle_expense_pkr: _ve, received_by: _rb, by_hand: _bh, nature: _n, ...legacyPatch } = headerPatch;
+      void _ve;
+      void _rb;
+      void _bh;
+      void _n;
+      const retry = await supabase
+        .from("incoming_goods")
+        .update(legacyPatch)
+        .eq("id", id)
+        .eq("status", "draft")
+        .select()
+        .single();
+      header = retry.data;
+      hError = retry.error;
+    }
+    if (hError || !header) return fail(hError?.message ?? "Inward voucher could not be updated");
+    const { error: delError } = await supabase.from("incoming_goods_items").delete().eq("incoming_id", id);
+    if (delError) return fail(delError.message);
+    let iRes = await supabase.from("incoming_goods_items").insert(lines.map((l) => ({ ...l, incoming_id: id })));
+    if (iRes.error && /column .* does not exist|could not find the '.*' column.*in the schema cache|schema cache/i.test(iRes.error.message)) {
+      const legacyLines = lines.map((l) => {
+        const { lot_no: _lot, ...rest } = l;
+        void _lot;
+        return { ...rest, incoming_id: id };
+      });
+      iRes = await supabase.from("incoming_goods_items").insert(legacyLines);
+    }
+    if (iRes.error) return fail(iRes.error.message);
+    await logAudit(supabase, {
+      action: "update",
+      entityType: "incoming_goods",
+      entityId: id,
+      voucherNo: existing.voucher_no,
+      after: { total_bags: totalBags, total_net_weight_kg: totalNet, total_value: totalValue },
+      userId: gate.actor.userId,
+      userEmail: gate.actor.email,
+    });
+    revalidateInward();
+    return ok({ ...header, items: lines });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
 // ---------------- Post ----------------
 export async function postInward(id: string, clientToken?: string): Promise<ActionResult> {
   try {
