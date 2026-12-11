@@ -13,7 +13,7 @@ import {
   CreditCard,
   TrendingUp,
 } from "lucide-react"
-import { listReceipts, listInvoices, postReceipt, reverseReceipt, createInvoice, postInvoice, reverseInvoice, listCashAccounts, getBillingInitData } from "@/app/actions/finance"
+import { listReceipts, listInvoices, postReceipt, reverseReceipt, deleteReceiptDraft, createInvoice, postInvoice, reverseInvoice, deleteInvoiceDraft, updateInvoiceDraft, listCashAccounts, getBillingInitData } from "@/app/actions/finance"
 import { amountInWordsPKR, customerBalanceNetOfAdvances } from "@/lib/calc/finance"
 import { listParties, createParty } from "@/app/actions/masters"
 import { InvoicePrint } from "@/components/print/invoice-print"
@@ -63,6 +63,10 @@ export default function BillingPage() {
   const [invPrice, setInvPrice] = React.useState<number>(0)
   const [invPending, setInvPending] = React.useState(false)
   const [invReverseTarget, setInvReverseTarget] = React.useState<any | null>(null)
+  const [editingInvoice, setEditingInvoice] = React.useState<any | null>(null)
+  const [invDeleteTarget, setInvDeleteTarget] = React.useState<any | null>(null)
+  const [receiptDeleteTarget, setReceiptDeleteTarget] = React.useState<any | null>(null)
+  const [draftDeleting, setDraftDeleting] = React.useState(false)
   const [invReversing, setInvReversing] = React.useState(false)
 
   const hasLoadedRef = React.useRef(false)
@@ -146,7 +150,7 @@ export default function BillingPage() {
     try {
       const res = await reverseReceipt(receiptReverseTarget.id, `${reasonCode}: ${reason}`)
       if (!res.success) { setFormError(res.error ?? "Could not reverse the receipt."); return }
-      setFormNotice(`${receiptReverseTarget.receipt_no} reversed.`)
+      setFormNotice(`${receiptReverseTarget.receipt_no} deleted — its cash effect has been reversed.`)
       setReceiptReverseTarget(null)
       await loadData()
     } finally { setReceiptReversing(false) }
@@ -165,13 +169,26 @@ export default function BillingPage() {
     }
     setInvPending(true)
     try {
-      const created = await createInvoice({
-        customerId: invCustomerId, sourceType: "manual", clientToken: submissionToken(invoiceTokenRef, "invoice"),
-        lines: [{ description: invDesc.trim(), quantity: invQty, unitPrice: invPrice }],
-      })
-      if (!created.success || !(created.data as any)?.id) {
-        setFormError(created.error ?? "Could not create the invoice.")
-        return
+      let created: { success: boolean; data?: any; error?: string }
+      if (editingInvoice) {
+        const updated = await updateInvoiceDraft(editingInvoice.id, {
+          customerId: invCustomerId,
+          lines: [{ description: invDesc.trim(), quantity: invQty, unitPrice: invPrice }],
+        })
+        if (!updated.success) {
+          setFormError(updated.error ?? "Could not save the invoice changes.")
+          return
+        }
+        created = { success: true, data: { id: editingInvoice.id, invoice_no: editingInvoice.invoice_no } }
+      } else {
+        created = await createInvoice({
+          customerId: invCustomerId, sourceType: "manual", clientToken: submissionToken(invoiceTokenRef, "invoice"),
+          lines: [{ description: invDesc.trim(), quantity: invQty, unitPrice: invPrice }],
+        })
+        if (!created.success || !(created.data as any)?.id) {
+          setFormError(created.error ?? "Could not create the invoice.")
+          return
+        }
       }
       const posted = await postInvoice((created.data as any).id)
       if (!posted.success) {
@@ -192,6 +209,7 @@ export default function BillingPage() {
         status: "posted",
       })
       resetSubmissionToken(invoiceTokenRef)
+      setEditingInvoice(null)
       await loadData()
     } finally { setInvPending(false) }
   }
@@ -208,6 +226,20 @@ export default function BillingPage() {
     }
     setInvPending(true)
     try {
+      if (editingInvoice) {
+        const updated = await updateInvoiceDraft(editingInvoice.id, {
+          customerId: invCustomerId,
+          lines: [{ description: invDesc.trim(), quantity: invQty, unitPrice: invPrice }],
+        })
+        if (!updated.success) {
+          setFormError(updated.error ?? "Could not save the invoice changes.")
+          return
+        }
+        setFormNotice(`Invoice ${editingInvoice.invoice_no ?? ""} updated — post it from the invoices table below.`)
+        setEditingInvoice(null)
+        await loadData()
+        return
+      }
       const created = await createInvoice({
         customerId: invCustomerId, sourceType: "manual", clientToken: submissionToken(invoiceTokenRef, "invoice"),
         lines: [{ description: invDesc.trim(), quantity: invQty, unitPrice: invPrice }],
@@ -221,6 +253,45 @@ export default function BillingPage() {
       resetSubmissionToken(invoiceTokenRef)
       await loadData()
     } finally { setInvPending(false) }
+  }
+
+  const handleEditInvoiceDraft = (row: any) => {
+    const lines = (row.invoice_lines ?? row.lines ?? []) as any[]
+    if (lines.length !== 1) {
+      setFormError("This draft has more than one line, so it cannot be edited in the single-line form. Delete it and create a new invoice instead.")
+      return
+    }
+    setEditingInvoice(row)
+    setInvCustomerId(row.customer_id ?? "")
+    setInvDesc(lines[0].description ?? "")
+    setInvQty(Number(lines[0].quantity) || 1)
+    setInvPrice(Number(lines[0].unit_price ?? lines[0].unitPrice) || 0)
+    setFormNotice(`Editing draft ${row.invoice_no} — change the fields above, then Save changes or post it.`)
+  }
+
+  const handleDeleteInvoiceDraft = async () => {
+    if (!invDeleteTarget || draftDeleting) return
+    setDraftDeleting(true)
+    try {
+      const res = await deleteInvoiceDraft(invDeleteTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the invoice draft."); setInvDeleteTarget(null); return }
+      if (editingInvoice?.id === invDeleteTarget.id) setEditingInvoice(null)
+      setFormNotice(`Invoice draft ${invDeleteTarget.invoice_no} deleted.`)
+      setInvDeleteTarget(null)
+      await loadData()
+    } finally { setDraftDeleting(false) }
+  }
+
+  const handleDeleteReceiptDraft = async () => {
+    if (!receiptDeleteTarget || draftDeleting) return
+    setDraftDeleting(true)
+    try {
+      const res = await deleteReceiptDraft(receiptDeleteTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the receipt draft."); setReceiptDeleteTarget(null); return }
+      setFormNotice(`Receipt draft ${receiptDeleteTarget.receipt_no} deleted.`)
+      setReceiptDeleteTarget(null)
+      await loadData()
+    } finally { setDraftDeleting(false) }
   }
 
   const handlePostInvoiceDraft = async (row: any) => {
@@ -379,7 +450,8 @@ export default function BillingPage() {
                 <div className="flex gap-2 pt-1">
                   <button type="button" onClick={() => setPrintReceipt(r)} className="px-2 py-1 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print voucher</button>
                   {(r as any).status === "draft" && (<button type="button" onClick={() => handlePostReceiptDraft(r)} className="px-2 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button>)}
-                  {(r as any).status === "posted" && (<button type="button" onClick={() => setReceiptReverseTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Reverse</button>)}
+                  {(r as any).status === "draft" && (<button type="button" onClick={() => setReceiptDeleteTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}
+                  {(r as any).status === "posted" && (<button type="button" onClick={() => setReceiptReverseTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}
                 </div>
               </div>
             ))}
@@ -430,7 +502,7 @@ export default function BillingPage() {
         <div className="overflow-x-auto mb-4"><table className="w-full text-left text-xs min-w-[720px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Invoice</th><th className="pb-2">Date</th><th className="pb-2">Customer</th><th className="pb-2 text-right">Total</th><th className="pb-2 text-right">Paid</th><th className="pb-2 text-right">Balance</th><th className="pb-2 text-center">Status / Actions</th></tr></thead>
           <tbody className="divide-y divide-border">
             {invoices.length === 0 && <tr><td colSpan={7} className="py-4"><EmptyState title="No invoices yet" hint="An invoice bills a customer for work done. Create one in the form below — it posts as revenue, and receipts collect it." actionLabel="Create invoice" onAction={() => document.getElementById("customer")?.focus()} /></td></tr>}
-            {invoices.map((i) => (<tr key={i.id}><td className="py-2 font-mono font-bold">{i.invoice_no}</td><td className="py-2 text-muted-foreground">{formatDate(i.date)}</td><td className="py-2">{customers.find((c) => c.id === i.customer_id)?.name ?? "Not set"}</td><td className="py-2 text-right">{formatCurrency(Number(i.total_amount || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(i.paid_amount || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(i.balance_amount ?? Number(i.total_amount || 0) - Number(i.paid_amount || 0)))}</td><td className="py-2 text-center">{i.status}{i.status === "draft" && (<button type="button" onClick={() => handlePostInvoiceDraft(i)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button>)}<button type="button" onClick={() => setPrintInvoice(i)} className="ml-2 px-2 py-0.5 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print</button>{i.status === "posted" && (<button type="button" onClick={() => setInvReverseTarget(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Reverse</button>)}</td></tr>))}
+            {invoices.map((i) => (<tr key={i.id}><td className="py-2 font-mono font-bold">{i.invoice_no}</td><td className="py-2 text-muted-foreground">{formatDate(i.date)}</td><td className="py-2">{customers.find((c) => c.id === i.customer_id)?.name ?? "Not set"}</td><td className="py-2 text-right">{formatCurrency(Number(i.total_amount || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(i.paid_amount || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(i.balance_amount ?? Number(i.total_amount || 0) - Number(i.paid_amount || 0)))}</td><td className="py-2 text-center">{i.status}{i.status === "draft" && (<button type="button" onClick={() => handlePostInvoiceDraft(i)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button>)}{i.status === "draft" && (<button type="button" onClick={() => handleEditInvoiceDraft(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>)}{i.status === "draft" && (<button type="button" onClick={() => setInvDeleteTarget(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}<button type="button" onClick={() => setPrintInvoice(i)} className="ml-2 px-2 py-0.5 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print</button>{i.status === "posted" && (<button type="button" onClick={() => setInvReverseTarget(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}</td></tr>))}
           </tbody></table>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span>Showing {invoices.length === 0 ? 0 : (invoicePage - 1) * pageSize + 1}–{(invoicePage - 1) * pageSize + invoices.length} of {totalInvoices} invoices</span>
@@ -444,7 +516,7 @@ export default function BillingPage() {
           <div><label className="block font-medium text-foreground mb-1" htmlFor="description">Description *</label><input id="description" value={invDesc} onChange={(e) => setInvDesc(e.target.value)} className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground" required /></div>
           <div><label className="block font-medium text-foreground mb-1" htmlFor="quantity">Quantity *</label><input id="quantity" type="number" value={invQty} onChange={(e) => setInvQty(Number(e.target.value))} min="1" className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground font-mono" required /></div>
           <div><label className="block font-medium text-foreground mb-1" htmlFor="unit-price">Unit price *</label><input id="unit-price" type="number" value={invPrice} onChange={(e) => setInvPrice(Number(e.target.value))} min="0" className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground font-mono" required /></div>
-          <div className="sm:col-span-2 lg:col-span-4 flex flex-wrap items-center justify-between gap-3"><span className="font-semibold text-foreground">Line amount: {formatCurrency(invQty * invPrice)}</span><span className="flex gap-2"><button type="button" onClick={handleSaveInvoiceDraft} disabled={invPending} className="px-4 py-2 rounded-lg bg-card border border-border font-bold cursor-pointer disabled:opacity-60">Save as draft</button><button type="submit" disabled={invPending} className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-60">{invPending ? "Posting…" : "Create & post invoice"}</button></span></div>
+          <div className="sm:col-span-2 lg:col-span-4 flex flex-wrap items-center justify-between gap-3"><span className="font-semibold text-foreground">Line amount: {formatCurrency(invQty * invPrice)}</span><span className="flex gap-2">{editingInvoice && (<button type="button" onClick={() => setEditingInvoice(null)} className="px-4 py-2 rounded-lg bg-card border border-border font-bold cursor-pointer">Cancel edit</button>)}<button type="button" onClick={handleSaveInvoiceDraft} disabled={invPending} className="px-4 py-2 rounded-lg bg-card border border-border font-bold cursor-pointer disabled:opacity-60">{editingInvoice ? "Save changes" : "Save as draft"}</button><button type="submit" disabled={invPending} className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-60">{invPending ? "Posting…" : editingInvoice ? "Save & post invoice" : "Create & post invoice"}</button></span></div>
         </form>
       </div>
       {printReceipt && printReceipt.status === "posted" && (
@@ -498,6 +570,8 @@ export default function BillingPage() {
           </div>
         </div>
       )}
+      <ConfirmDialog open={!!invDeleteTarget} title="Delete this invoice draft?" description="This draft has not charged the customer yet. Deleting it removes the entry completely." confirmLabel="Delete Draft" pending={draftDeleting} onConfirm={() => void handleDeleteInvoiceDraft()} onCancel={() => setInvDeleteTarget(null)} />
+      <ConfirmDialog open={!!receiptDeleteTarget} title="Delete this receipt draft?" description="This draft has not collected any cash yet. Deleting it removes the entry completely." confirmLabel="Delete Draft" pending={draftDeleting} onConfirm={() => void handleDeleteReceiptDraft()} onCancel={() => setReceiptDeleteTarget(null)} />
       <ReversalDialog open={!!receiptReverseTarget} voucherLabel={receiptReverseTarget?.receipt_no ?? ""} pending={receiptReversing} onConfirm={handleReceiptReverse} onCancel={() => setReceiptReverseTarget(null)} />
       <ReversalDialog open={!!invReverseTarget} voucherLabel={invReverseTarget?.invoice_no ?? ""} pending={invReversing} onConfirm={handleInvoiceReverse} onCancel={() => setInvReverseTarget(null)} />
     </div>

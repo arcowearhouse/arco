@@ -63,6 +63,7 @@ export default function ProductionPage() {
   const [reversalTarget, setReversalTarget] = React.useState<ProductionBatch | null>(null)
   const [isReversing, setIsReversing] = React.useState(false)
   const [deleteTarget, setDeleteTarget] = React.useState<ProductionBatch | null>(null)
+  const [editDraft, setEditDraft] = React.useState<any | null>(null)
   const [isDeleting, setIsDeleting] = React.useState(false)
   const [isPostingDraft, setIsPostingDraft] = React.useState(false)
   const [drillFilter, setDrillFilter] = React.useState<string | null>(null)
@@ -211,6 +212,13 @@ export default function ProductionPage() {
     } else {
       setSelectedBatchForPrint(b)
     }
+  }
+
+  const handleEditDraft = async (b: ProductionBatch) => {
+    const res = await getBatch(b.id)
+    if (!res.success) { setFormError(res.error ?? "Could not load the draft for editing."); return }
+    setEditDraft(res.data)
+    setIsBatchModalOpen(true)
   }
 
   const handlePostDraft = async (batch: any) => {
@@ -377,6 +385,13 @@ export default function ProductionPage() {
                           </button>
                           <button
                             type="button"
+                            onClick={() => void handleEditDraft(b)}
+                            className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setDeleteTarget(b)}
                             className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer"
                           >
@@ -389,9 +404,9 @@ export default function ProductionPage() {
                           type="button"
                           onClick={() => setReversalTarget(b)}
                           className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer"
-                          title="Reverse this posted batch (requires a reason)"
+                          title="Delete this posted batch — its stock movements are inverted (requires a reason)"
                         >
-                          Reverse
+                          Delete
                         </button>
                       )}
                     </div>
@@ -602,7 +617,7 @@ export default function ProductionPage() {
       <ConfirmDialog
         open={!!deleteTarget}
         title="Delete this draft batch?"
-        description={deleteTarget ? `${deleteTarget.batch_no} never posted, so deleting it changes no stock. Posted batches cannot be deleted.` : ""}
+        description={deleteTarget ? `${deleteTarget.batch_no} never posted, so deleting it changes no stock.` : ""}
         confirmLabel="Delete Draft"
         destructive
         pending={isDeleting}
@@ -619,7 +634,8 @@ export default function ProductionPage() {
       />
       <ProductionBatchDialog
         open={isBatchModalOpen}
-        onClose={() => setIsBatchModalOpen(false)}
+        onClose={() => { setIsBatchModalOpen(false); setEditDraft(null) }}
+        editDraft={editDraft}
         godowns={godowns}
         products={products}
         machines={machines}

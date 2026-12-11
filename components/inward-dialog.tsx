@@ -14,7 +14,7 @@
 import * as React from "react"
 import { Plus, CheckCircle2, Trash2 } from "lucide-react"
 import { postToken } from "@/lib/idempotency"
-import { createInwardDraft, postInward, getInward } from "@/app/actions/inward"
+import { createInwardDraft, postInward, getInward, updateInwardDraft } from "@/app/actions/inward"
 import { listGodowns, listProducts, listParties, createParty, createGodown, createProduct } from "@/app/actions/masters"
 import { InlineAdd, PARTY_FIELDS, GODOWN_FIELDS, PRODUCT_FIELDS } from "@/components/print/inline-add"
 import { AttachmentFields } from "@/components/attachment-fields"
@@ -37,6 +37,7 @@ export function InwardDialog({
   setOwners,
   onSaved,
   onPrinted,
+  editDraft,
 }: {
   open: boolean
   onClose: () => void
@@ -53,6 +54,8 @@ export function InwardDialog({
   onSaved: (notice: string, warning?: string) => Promise<void> | void
   /** Page shows the print viewer for this voucher. */
   onPrinted: (v: IncomingGoodsVoucher) => void
+  /** When set, the dialog edits this draft in place instead of creating. */
+  editDraft?: any | null
 }) {
   const [partyId, setPartyId] = React.useState("")
   const [godownId, setGodownId] = React.useState("")
@@ -90,6 +93,38 @@ export function InwardDialog({
   // previous half-filled voucher.
   React.useEffect(() => {
     if (!open) return
+    if (editDraft) {
+      setPartyId(editDraft.party_id ?? "")
+      setGodownId(editDraft.godown_id ?? "")
+      setOwnerId(editDraft.owner_party_id ?? "")
+      setBiltyNo(editDraft.bilty_no ?? "")
+      setVehicleNo(editDraft.vehicle_no ?? "")
+      setDriverName(editDraft.driver_name ?? "")
+      setDriverPhone(editDraft.driver_phone ?? "")
+      setVehicleExpense(editDraft.vehicle_expense_pkr != null ? String(editDraft.vehicle_expense_pkr) : "")
+      setNotes(editDraft.notes ?? "")
+      setInwardDate(String(editDraft.date ?? "").slice(0, 10))
+      setReceivedBy(editDraft.received_by ?? "")
+      setByHand(!!editDraft.by_hand)
+      setNature(editDraft.nature ?? "")
+      setAttachmentUrl(editDraft.attachment_url ?? "")
+      setAttachmentNote(editDraft.attachment_note ?? "")
+      const draftItems = (editDraft.incoming_goods_items ?? editDraft.items ?? []) as any[]
+      setItems(draftItems.length ? draftItems.map((it) => ({
+        productId: it.product_id ?? "",
+        bags: Number(it.bags_count) || 0,
+        grossWeight: Number(it.gross_weight_kg) || 0,
+        tareWeight: Number(it.tare_weight_kg) || 0,
+        rate: Number(it.rate_per_unit) || 0,
+        lotNo: it.lot_no ?? "",
+      })) : [{ productId: products[0]?.id ?? "", bags: 0, grossWeight: 0, tareWeight: 0, rate: 0, lotNo: "" }])
+      setError("")
+      setIsPending(false)
+      setIsSavingDraft(false)
+      setShowPostConfirm(false)
+      setDraftVoucher(null)
+      return
+    }
     setPartyId(parties[0]?.id ?? "")
     setGodownId(godowns[0]?.id ?? "")
     setOwnerId("")
@@ -210,6 +245,16 @@ export function InwardDialog({
     setError("")
     setIsSavingDraft(true)
     try {
+      if (editDraft) {
+        const updated = await updateInwardDraft(editDraft.id, draftPayload())
+        if (!updated.success) {
+          setError(updated.error ?? "Could not save the changes.")
+          return
+        }
+        await onSaved(`${editDraft.voucher_no ?? "Draft"} updated — stock is unchanged until it is posted.`)
+        onClose()
+        return
+      }
       const created = await createInwardDraft(draftPayload())
       if (!created.success || !(created.data as any)?.id) {
         setError(created.error ?? "Could not save the draft.")
@@ -290,13 +335,24 @@ export function InwardDialog({
     postGuard.current = true
     setIsPending(true)
     try {
-      const created = await createInwardDraft(draftPayload())
-      if (!created.success || !(created.data as any)?.id) {
-        // Close the confirm so the error is visible in the form banner
-        // (it would otherwise sit behind the confirm overlay).
-        setShowPostConfirm(false)
-        setError(created.error ?? "Could not create the inward draft.")
-        return
+      let created: { success: boolean; data?: any; error?: string }
+      if (editDraft) {
+        const updated = await updateInwardDraft(editDraft.id, draftPayload())
+        if (!updated.success) {
+          setShowPostConfirm(false)
+          setError(updated.error ?? "Could not save the changes.")
+          return
+        }
+        created = { success: true, data: { id: editDraft.id, voucher_no: editDraft.voucher_no } }
+      } else {
+        created = await createInwardDraft(draftPayload())
+        if (!created.success || !(created.data as any)?.id) {
+          // Close the confirm so the error is visible in the form banner
+          // (it would otherwise sit behind the confirm overlay).
+          setShowPostConfirm(false)
+          setError(created.error ?? "Could not create the inward draft.")
+          return
+        }
       }
       const posted = await postInward((created.data as any).id, postToken("inward:post", (created.data as any).id))
       if (!posted.success) {
@@ -335,7 +391,7 @@ export function InwardDialog({
         open={open}
         onClose={onClose}
         xl
-        title="New Receiving Voucher"
+        title={editDraft ? `Edit Receiving Voucher ${editDraft.voucher_no ?? ""}`.trim() : "New Receiving Voucher"}
         description="A receipt only: posting increases godown stock. The vendor bill is created separately in Purchases."
       >
         <form onSubmit={handleSubmitVoucher} className="space-y-5 pt-1">
@@ -573,7 +629,7 @@ export function InwardDialog({
               className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-muted text-foreground text-xs font-bold shadow-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
             >
               {isSavingDraft ? <SubmitSpinner /> : null}
-              <span>{isSavingDraft ? "Saving…" : "Save as draft"}</span>
+              <span>{isSavingDraft ? "Saving…" : editDraft ? "Save changes" : "Save as draft"}</span>
             </button>
             <button
               type="submit"

@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   Download,
 } from "lucide-react"
-import { listGatePasses, getGatePass, postGatePass, reverseGatePass, approveGatePass, getGatePassInitData } from "@/app/actions/gatepass"
+import { listGatePasses, getGatePass, postGatePass, deleteGatePassDraft, reverseGatePass, approveGatePass, getGatePassInitData } from "@/app/actions/gatepass"
 import { getStockSummary } from "@/app/actions/inventory"
 import { listGodowns, listProducts, listParties, listPackagingTypes } from "@/app/actions/masters"
 import { getCompanySettings, getAppSetting } from "@/app/actions/settings"
@@ -25,6 +25,7 @@ import {
   EmptyState,
   FilterBanner,
   ReversalDialog,
+  ConfirmDialog,
   getUrlFilter,
   isTodayISO,
 } from "@/components/erp-ui"
@@ -88,6 +89,9 @@ export default function GatePassPage() {
   const [formNotice, setFormNotice] = React.useState("")
   const [isPending, setIsPending] = React.useState(false)
   const [reversalTarget, setReversalTarget] = React.useState<GatePassRow | null>(null)
+  const [deleteTarget, setDeleteTarget] = React.useState<GatePassRow | null>(null)
+  const [isDeleting, setIsDeleting] = React.useState(false)
+  const [editDraft, setEditDraft] = React.useState<any | null>(null)
   const [rejectTarget, setRejectTarget] = React.useState<GatePassRow | null>(null)
   const [isApproving, setIsApproving] = React.useState(false)
   const [isReversing, setIsReversing] = React.useState(false)
@@ -173,6 +177,25 @@ export default function GatePassPage() {
   // Post a draft pass from the register (e.g. one saved via "Save as
   // draft" or rejected back to draft). Uses the existing post action;
   // a posted pass opens its print document immediately.
+  const handleEditDraft = async (gp: GatePassRow) => {
+    const res = await getGatePass(gp.id)
+    if (!res.success) { setFormError(res.error ?? "Could not load the draft for editing."); return }
+    const row: any = res.data
+    setEditDraft({ ...row, items: row.gate_pass_items ?? row.items ?? [] })
+    setIsModalOpen(true)
+  }
+
+  const handleDeleteDraft = async () => {
+    if (!deleteTarget || isDeleting) return
+    setIsDeleting(true)
+    try {
+      const res = await deleteGatePassDraft(deleteTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the draft."); setDeleteTarget(null); return }
+      setDeleteTarget(null)
+      await handleDialogSaved(`${deleteTarget.pass_no} draft deleted.`)
+    } finally { setIsDeleting(false) }
+  }
+
   const handlePostDraft = async (gp: GatePassRow) => {
     if (isPending) return
     setIsPending(true)
@@ -517,6 +540,26 @@ export default function GatePassPage() {
                           Post
                         </button>
                       )}
+                      {gp.status === "draft" && (
+                        <button
+                          type="button"
+                          onClick={() => void handleEditDraft(gp)}
+                          className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer"
+                          title="Edit this draft"
+                        >
+                          Edit
+                        </button>
+                      )}
+                      {gp.status === "draft" && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(gp)}
+                          className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer"
+                          title="Delete this draft"
+                        >
+                          Delete
+                        </button>
+                      )}
                       {gp.status === "awaiting_approval" && (
                         <>
                           <button
@@ -574,9 +617,9 @@ export default function GatePassPage() {
                           type="button"
                           onClick={() => setReversalTarget(gp)}
                           className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer"
-                          title="Reverse this dispatched pass (requires a reason)"
+                          title="Delete this dispatched pass — its stock is restored (requires a reason)"
                         >
-                          Reverse
+                          Delete
                         </button>
                       )}
                     </div>
@@ -639,6 +682,15 @@ export default function GatePassPage() {
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={!!deleteTarget}
+        title="Delete this gate pass draft?"
+        description="This draft has not deducted any stock yet. Deleting it removes the entry completely."
+        confirmLabel="Delete Draft"
+        pending={isDeleting}
+        onConfirm={() => void handleDeleteDraft()}
+        onCancel={() => setDeleteTarget(null)}
+      />
       <ReversalDialog
         open={!!reversalTarget}
         voucherLabel={reversalTarget?.pass_no ?? ""}
@@ -649,7 +701,8 @@ export default function GatePassPage() {
       />
       <GatePassDialog
         open={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
+        onClose={() => { setIsModalOpen(false); setEditDraft(null) }}
+        editDraft={editDraft}
         godowns={godowns}
         products={products}
         customers={customers}

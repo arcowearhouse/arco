@@ -36,7 +36,7 @@ import {
   Layers,
 } from "lucide-react"
 import { getBardanaLedger } from "@/app/actions/finance"
-import { listPackingRecords, createPackingRecord, listBatches, getPackingInitData } from "@/app/actions/production"
+import { listPackingRecords, createPackingRecord, listBatches, getPackingInitData , reversePackingRecord } from "@/app/actions/production"
 import { listPackagingTypes, listProducts, listParties, createParty, createProduct, createPackagingType } from "@/app/actions/masters"
 import { PackingRecordPrint } from "@/components/print/packing-record-print"
 import { PrintButton } from "@/components/print/print-button"
@@ -51,6 +51,7 @@ import {
   EmptyState,
   SubmitSpinner,
   isPositive,
+  ReversalDialog,
 } from "@/components/erp-ui"
 import { PackingSkeleton } from "@/components/route-skeletons"
 
@@ -98,6 +99,8 @@ function PackingPageInner() {
 
   const [packaging, setPackaging] = React.useState<PackagingType[]>([])
   const [packingRecords, setPackingRecords] = React.useState<PackingRecord[]>([])
+  const [packingDeleteTarget, setPackingDeleteTarget] = React.useState<any | null>(null)
+  const [isPackingReversing, setIsPackingReversing] = React.useState(false)
   const [printPacking, setPrintPacking] = React.useState<PackingRecord | null>(null)
   const [products, setProducts] = React.useState<Product[]>([])
   const [parties, setParties] = React.useState<any[]>([])
@@ -150,6 +153,18 @@ function PackingPageInner() {
   const [isBatchPending, setIsBatchPending] = React.useState(false)
 
   const hasLoadedRef = React.useRef(false)
+  const handleDeletePacking = async (reasonCode: string, reason: string) => {
+    if (!packingDeleteTarget || isPackingReversing) return
+    setIsPackingReversing(true)
+    try {
+      const res = await reversePackingRecord(packingDeleteTarget.id, `${reasonCode}: ${reason}`)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the packing entry."); setPackingDeleteTarget(null); return }
+      setFormNotice(`${packingDeleteTarget.packing_no} deleted — packaging stock restored.`)
+      setPackingDeleteTarget(null)
+      await loadData()
+    } finally { setIsPackingReversing(false) }
+  }
+
   const loadData = React.useCallback(async () => {
     if (!hasLoadedRef.current) {
       setIsLoading(true)
@@ -798,7 +813,7 @@ function PackingPageInner() {
                   <th className="pb-3 font-bold text-right">Total Weight</th>
                   <th className="pb-3 font-bold text-right">Damaged Bags</th>
                   <th className="pb-3 font-bold text-right">Labor Charge</th>
-                  <th className="pb-3 font-bold text-center">Status</th><th className="pb-3 font-bold text-center">Print</th>
+                  <th className="pb-3 font-bold text-center">Status</th><th className="pb-3 font-bold text-center">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border font-mono">
@@ -817,7 +832,15 @@ function PackingPageInner() {
                         {r.status}
                       </span>
                     </td>
-                    <td className="py-3 text-center"><button type="button" onClick={() => setPrintPacking(r)} className="px-2 py-1 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print</button></td>
+                    <td className="py-3 text-center">
+                      <button type="button" onClick={() => setPrintPacking(r)} className="px-2 py-1 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print</button>
+                      {r.status !== "reversed" && !(r as any).batch_id && (
+                        <button type="button" onClick={() => setPackingDeleteTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer" title="Delete this packing entry — packaging stock is restored">Delete</button>
+                      )}
+                      {r.status !== "reversed" && (r as any).batch_id && (
+                        <span className="block text-[10px] text-muted-foreground font-sans" title="Part of a production batch">Delete via batch</span>
+                      )}
+                    </td>
                   </tr>
                 ))}
                 {packingRecords.length === 0 && (
@@ -832,6 +855,15 @@ function PackingPageInner() {
           </div>
         </div>
       )}
+
+      <ReversalDialog
+        open={!!packingDeleteTarget}
+        voucherLabel={packingDeleteTarget?.packing_no ?? ""}
+        note="The packaging (bardana) stock this entry consumed will be restored and the entry marked deleted."
+        pending={isPackingReversing}
+        onConfirm={handleDeletePacking}
+        onCancel={() => setPackingDeleteTarget(null)}
+      />
 
       {printPacking && tab === "history" && (
         <div className="expensive-card p-4">

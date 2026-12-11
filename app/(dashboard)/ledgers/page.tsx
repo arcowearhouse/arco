@@ -17,6 +17,7 @@ import {
   getVendorStatement,
   getBardanaLedger,
   listCashAccounts,
+  reversePartyAdjustment,
 } from "@/app/actions/finance"
 import {
   listGodowns,
@@ -33,7 +34,7 @@ import { PrintButton } from "@/components/print/print-button"
 import { formatCurrency, formatWeight } from "@/lib/utils"
 import { exportReportToCsv, exportToExcel, exportToPdf } from "@/lib/export-utils"
 import { logExport } from "@/app/actions/audit-log"
-import { AlertBanner, EmptyState } from "@/components/erp-ui"
+import { AlertBanner, EmptyState, ReversalDialog } from "@/components/erp-ui"
 import { LedgersSkeleton } from "@/components/route-skeletons"
 
 type Tab = "stock" | "party" | "cash" | "bardana" | "cost" | "payments"
@@ -163,6 +164,8 @@ export default function LedgersPage() {
   const [stmtPartyId, setStmtPartyId] = React.useState("")
   const [stmt, setStmt] = React.useState<any | null>(null)
   const [stmtBusy, setStmtBusy] = React.useState(false)
+  const [adjDeleteTarget, setAdjDeleteTarget] = React.useState<any | null>(null)
+  const [adjDeleting, setAdjDeleting] = React.useState(false)
 
   // --- Cash tab (getDaybook, the Daybook page's action) ---
   const [cashAccountId, setCashAccountId] = React.useState("")
@@ -249,6 +252,17 @@ export default function LedgersPage() {
       setStmtBusy(false)
     }
   }, [stmtPartyId, stmtKind, from, to])
+
+  const handleDeleteAdjustment = async (reasonCode: string, reason: string) => {
+    if (!adjDeleteTarget || adjDeleting) return
+    setAdjDeleting(true)
+    try {
+      const res = await reversePartyAdjustment({ partyId: stmtPartyId, voucherNo: adjDeleteTarget.voucher_no, reason: `${reasonCode}: ${reason}` })
+      if (!res.success) { setError(res.error ?? "Could not delete the adjustment."); setAdjDeleteTarget(null); return }
+      setAdjDeleteTarget(null)
+      await loadParty()
+    } finally { setAdjDeleting(false) }
+  }
 
   const loadCash = React.useCallback(async () => {
     if (!from || !to) return
@@ -681,7 +695,7 @@ export default function LedgersPage() {
                 <table className="w-full text-left text-xs min-w-[640px]">
                   <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold">
                     <th className={thCls}>Date</th><th className={thCls}>Voucher</th><th className={thCls}>Type</th>
-                    <th className={`${thCls} text-right`}>Debit</th><th className={`${thCls} text-right`}>Credit</th><th className={`${thCls} text-right`}>Balance</th>
+                    <th className={`${thCls} text-right`}>Debit</th><th className={`${thCls} text-right`}>Credit</th><th className={`${thCls} text-right`}>Balance</th><th className={`${thCls} text-center`}>Actions</th>
                   </tr></thead>
                   <tbody className="divide-y divide-border">
                     {partyWin.window.map((e: any) => (
@@ -692,6 +706,11 @@ export default function LedgersPage() {
                         <td className="py-2 text-right">{formatCurrency(Number(e.debit || 0))}</td>
                         <td className="py-2 text-right">{formatCurrency(Number(e.credit || 0))}</td>
                         <td className="py-2 text-right font-bold">{formatCurrency(Number(e.running_balance || 0))}</td>
+                        <td className="py-2 text-center">
+                          {e.entry_type === "adjustment" && (
+                            <button type="button" onClick={() => setAdjDeleteTarget(e)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer" title="Delete this adjustment — its balance effect is reversed">Delete</button>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -1016,6 +1035,14 @@ export default function LedgersPage() {
           )}
         </div>
       )}
-    </div>
+          <ReversalDialog
+        open={!!adjDeleteTarget}
+        voucherLabel={adjDeleteTarget?.voucher_no ?? ""}
+        note="An opposite entry will be posted, so the party balance returns to what it was before this adjustment."
+        pending={adjDeleting}
+        onConfirm={handleDeleteAdjustment}
+        onCancel={() => setAdjDeleteTarget(null)}
+      />
+</div>
   )
 }

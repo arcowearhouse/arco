@@ -10,7 +10,7 @@ import {
   DollarSign,
   Package,
 } from "lucide-react"
-import { listPurchases, postPurchase, reversePurchase, listPurchaseReturns, createPurchaseReturn, postPurchaseReturn, allocatePayment, listCashAccounts, getPurchasesInitData } from "@/app/actions/finance"
+import { listPurchases, postPurchase, reversePurchase, deletePurchaseDraft, listPurchaseReturns, createPurchaseReturn, postPurchaseReturn, deletePurchaseReturnDraft, allocatePayment, listCashAccounts, getPurchasesInitData } from "@/app/actions/finance"
 import { listParties, listGodowns, listProducts } from "@/app/actions/masters"
 import { PurchasePrint } from "@/components/print/purchase-print"
 import { PurchaseVoucher, Party, Godown, Product } from "@/lib/types/database"
@@ -20,6 +20,7 @@ import {
   EmptyState,
   FilterBanner,
   ReversalDialog,
+  ConfirmDialog,
   getUrlFilter,
 } from "@/components/erp-ui"
 import { PurchaseDialog } from "@/components/purchase-dialog"
@@ -42,6 +43,10 @@ export default function PurchasesPage() {
   const [isReversing, setIsReversing] = React.useState(false)
   const [drillFilter, setDrillFilter] = React.useState<string | null>(null)
   const [returns, setReturns] = React.useState<any[]>([])
+  const [deletePurchaseTarget, setDeletePurchaseTarget] = React.useState<any | null>(null)
+  const [deleteReturnTarget, setDeleteReturnTarget] = React.useState<any | null>(null)
+  const [postingPurchaseId, setPostingPurchaseId] = React.useState<string | null>(null)
+  const [draftDeleting, setDraftDeleting] = React.useState(false)
   const [retPurchaseId, setRetPurchaseId] = React.useState("")
   const [retQty, setRetQty] = React.useState<number>(0)
   const [retPrice, setRetPrice] = React.useState<number>(0)
@@ -126,6 +131,41 @@ export default function PurchasesPage() {
       setFormNotice(`Purchase ${(res.data as any)?.purchase_no ?? ""} posted — vendor payable recorded.`)
       await loadData()
     } finally { setDraftPostPending(null) }
+  }
+
+  const handlePostPurchaseDraft = async (p: any) => {
+    if (postingPurchaseId) return
+    setPostingPurchaseId(p.id)
+    try {
+      const res = await postPurchase(p.id)
+      if (!res.success) { setFormError(res.error ?? "Could not post the purchase."); return }
+      setFormNotice(`Purchase ${p.purchase_no} posted — stock and vendor payable updated.`)
+      await loadData()
+    } finally { setPostingPurchaseId(null) }
+  }
+
+  const handleDeletePurchaseDraft = async () => {
+    if (!deletePurchaseTarget || draftDeleting) return
+    setDraftDeleting(true)
+    try {
+      const res = await deletePurchaseDraft(deletePurchaseTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the purchase draft."); setDeletePurchaseTarget(null); return }
+      setFormNotice(`Purchase draft ${deletePurchaseTarget.purchase_no} deleted.`)
+      setDeletePurchaseTarget(null)
+      await loadData()
+    } finally { setDraftDeleting(false) }
+  }
+
+  const handleDeleteReturnDraft = async () => {
+    if (!deleteReturnTarget || draftDeleting) return
+    setDraftDeleting(true)
+    try {
+      const res = await deletePurchaseReturnDraft(deleteReturnTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the return draft."); setDeleteReturnTarget(null); return }
+      setFormNotice(`Purchase return draft ${deleteReturnTarget.return_no} deleted.`)
+      setDeleteReturnTarget(null)
+      await loadData()
+    } finally { setDraftDeleting(false) }
   }
 
   const handlePurchaseReturn = async (e: React.FormEvent) => {
@@ -313,14 +353,35 @@ export default function PurchasesPage() {
                         Pay
                       </button>
                     )}
+                    {p.status === "draft" && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePostPurchaseDraft(p)}
+                        disabled={postingPurchaseId === p.id}
+                        className="px-2 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                        title="Post this draft: stock and vendor payable update"
+                      >
+                        Post
+                      </button>
+                    )}
+                    {p.status === "draft" && (
+                      <button
+                        type="button"
+                        onClick={() => setDeletePurchaseTarget(p)}
+                        className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer"
+                        title="Delete this draft"
+                      >
+                        Delete
+                      </button>
+                    )}
                     {p.status === "posted" && (
                       <button
                         type="button"
                         onClick={() => setReversalTarget(p)}
                         className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer"
-                        title="Reverse this purchase (requires a reason)"
+                        title="Delete this posted purchase — stock and vendor balance are reversed (requires a reason)"
                       >
-                        Reverse
+                        Delete
                       </button>
                     )}
                   </td>
@@ -394,7 +455,10 @@ export default function PurchasesPage() {
               <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-amber-500/10 border border-amber-500/20 text-xs">
                 <span className="font-mono font-bold">{r.return_no}</span>
                 <span className="text-muted-foreground">{formatCurrency(Number(r.total_amount || 0))} — draft only, nothing has moved yet</span>
-                <button type="button" disabled={retPostPending === r.id} onClick={() => handlePostDraftReturn(r.id)} className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-60">{retPostPending === r.id ? "Posting…" : "Post return"}</button>
+                <span className="flex gap-2">
+                  <button type="button" disabled={retPostPending === r.id} onClick={() => handlePostDraftReturn(r.id)} className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-60">{retPostPending === r.id ? "Posting…" : "Post return"}</button>
+                  <button type="button" onClick={() => setDeleteReturnTarget(r)} className="px-3 py-1.5 rounded-lg hover:bg-red-500/10 text-red-600 dark:text-red-400 font-bold cursor-pointer">Delete</button>
+                </span>
               </div>
             ))}
           </div>
@@ -434,6 +498,8 @@ export default function PurchasesPage() {
           </div>
         </div>
       )}
+      <ConfirmDialog open={!!deletePurchaseTarget} title="Delete this purchase draft?" description="This draft has not added stock or vendor payable yet. Deleting it removes the entry completely." confirmLabel="Delete Draft" pending={draftDeleting} onConfirm={() => void handleDeletePurchaseDraft()} onCancel={() => setDeletePurchaseTarget(null)} />
+      <ConfirmDialog open={!!deleteReturnTarget} title="Delete this return draft?" description="This draft return has not moved any stock yet. Deleting it removes the entry completely." confirmLabel="Delete Draft" pending={draftDeleting} onConfirm={() => void handleDeleteReturnDraft()} onCancel={() => setDeleteReturnTarget(null)} />
       <ReversalDialog
         open={!!reversalTarget}
         voucherLabel={reversalTarget?.purchase_no ?? ""}

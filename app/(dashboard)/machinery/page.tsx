@@ -39,6 +39,7 @@ export default function MachineryJobsPage() {
   const [formError, setFormError] = React.useState("")
   const [formNotice, setFormNotice] = React.useState("")
   const [deleteTarget, setDeleteTarget] = React.useState<any | null>(null)
+  const [editDraft, setEditDraft] = React.useState<any | null>(null)
   const [isDeleting, setIsDeleting] = React.useState(false)
   const [isPostingDraft, setIsPostingDraft] = React.useState(false)
   const [processingTypes, setProcessingTypes] = React.useState<string[]>([])
@@ -80,6 +81,13 @@ export default function MachineryJobsPage() {
   // Mount load: without this the page never leaves its skeleton —
   // isLoading starts true and only post-action handlers reloaded before.
   React.useEffect(() => { loadData() }, [loadData])
+
+  const handleEditDraft = async (j: any) => {
+    const res = await getJob(j.id)
+    if (!res.success) { setFormError(res.error ?? "Could not load the draft for editing."); return }
+    setEditDraft(res.data)
+    setIsModalOpen(true)
+  }
 
   const handlePostDraft = async (job: any) => {
     if (isPostingDraft) return
@@ -238,11 +246,12 @@ export default function MachineryJobsPage() {
                     {j.status === "draft" && (
                       <>
                         <button type="button" onClick={() => handlePostDraft(j)} disabled={isPostingDraft} className="ml-2 px-2 py-0.5 rounded-md hover:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer disabled:opacity-60">Post</button>
+                        <button type="button" onClick={() => void handleEditDraft(j)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
                         <button type="button" onClick={() => setDeleteTarget(j)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
                       </>
                     )}
                     {j.status === "posted" && (
-                      <button type="button" onClick={() => setReversalTarget(j)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Reverse</button>
+                      <button type="button" onClick={() => setReversalTarget(j)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
                     )}
                   </td>
                 </tr>
@@ -266,7 +275,8 @@ export default function MachineryJobsPage() {
 
       <MachineryJobDialog
         open={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
+        onClose={() => { setIsModalOpen(false); setEditDraft(null) }}
+        editDraft={editDraft}
         machines={machines}
         customers={customers}
         products={products}
@@ -287,7 +297,7 @@ export default function MachineryJobsPage() {
       <ConfirmDialog
         open={!!deleteTarget}
         title="Delete this draft job?"
-        description={deleteTarget ? `${deleteTarget.job_no} never posted, so deleting it changes no stock. Posted jobs cannot be deleted.` : ""}
+        description={deleteTarget ? `${deleteTarget.job_no} never posted, so deleting it changes no stock.` : ""}
         confirmLabel="Delete Draft"
         destructive
         pending={isDeleting}

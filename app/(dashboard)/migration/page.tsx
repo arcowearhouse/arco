@@ -14,7 +14,7 @@ import {
   Layers,
   FileText,
 } from "lucide-react"
-import { createOpeningBalance, listOpeningBalances, listCashAccounts } from "@/app/actions/finance"
+import { createOpeningBalance, listOpeningBalances, updateOpeningBalance, deleteOpeningBalance, listCashAccounts } from "@/app/actions/finance"
 import { getSettingsSnapshot } from "@/app/actions/settings"
 import { listGodowns, listProducts, createProduct, createParty } from "@/app/actions/masters"
 import { formatCurrency, formatWeight } from "@/lib/utils"
@@ -24,6 +24,7 @@ import {
   SubmitSpinner,
   isPositive,
 } from "@/components/erp-ui"
+import { Modal, Field, inputClass } from "@/components/erp-form"
 import { MigrationSkeleton } from "@/components/route-skeletons"
 
 interface DataDictionaryItem {
@@ -226,6 +227,11 @@ export default function MigrationPage() {
   const [importResult, setImportResult] = React.useState("")
   const [importPending, setImportPending] = React.useState(false)
   const [openingBalances, setOpeningBalances] = React.useState<any[]>([])
+  const [obEditTarget, setObEditTarget] = React.useState<any | null>(null)
+  const [obEditAmount, setObEditAmount] = React.useState("")
+  const [obEditDate, setObEditDate] = React.useState("")
+  const [obDeleteTarget, setObDeleteTarget] = React.useState<any | null>(null)
+  const [obBusy, setObBusy] = React.useState(false)
   const [cutoverDate, setCutoverDate] = React.useState<string | null>(null)
   const [importError, setImportError] = React.useState("")
 
@@ -358,6 +364,37 @@ export default function MigrationPage() {
     } finally {
       setImportPending(false)
     }
+  }
+
+  const reloadOpeningBalances = async () => {
+    const ob = await listOpeningBalances()
+    if (ob.success) setOpeningBalances(Array.isArray(ob.data) ? ob.data : [])
+  }
+
+  const handleEditOpeningBalance = async () => {
+    if (!obEditTarget || obBusy) return
+    const amount = Number(obEditAmount)
+    if (!Number.isFinite(amount)) { setFormError("Opening amount must be a number."); return }
+    setObBusy(true)
+    try {
+      const res = await updateOpeningBalance({ id: obEditTarget.id, amount, asOf: obEditDate ? `${obEditDate}T00:00:00.000Z` : undefined })
+      if (!res.success) { setFormError(res.error ?? "Could not update the opening balance."); return }
+      setFormNotice("Opening balance updated — statements now use the new amount.")
+      setObEditTarget(null)
+      await reloadOpeningBalances()
+    } finally { setObBusy(false) }
+  }
+
+  const handleDeleteOpeningBalance = async () => {
+    if (!obDeleteTarget || obBusy) return
+    setObBusy(true)
+    try {
+      const res = await deleteOpeningBalance(obDeleteTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the opening balance."); setObDeleteTarget(null); return }
+      setFormNotice("Opening balance deleted — statements no longer include it.")
+      setObDeleteTarget(null)
+      await reloadOpeningBalances()
+    } finally { setObBusy(false) }
   }
 
   const handleSaveOpeningBalance = (e: React.FormEvent) => {
@@ -656,13 +693,46 @@ export default function MigrationPage() {
       {activeTab === "opening_balances" && openingBalances.length > 0 && (
         <div className="expensive-card p-5">
           <h2 className="text-sm font-bold text-foreground mb-3">Recorded Balances ({openingBalances.length})</h2>
-          <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Kind</th><th className="pb-2">Entity</th><th className="pb-2 text-right">Amount</th><th className="pb-2 text-right">Quantity</th><th className="pb-2">As of</th></tr></thead>
+          <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Kind</th><th className="pb-2">Entity</th><th className="pb-2 text-right">Amount</th><th className="pb-2 text-right">Quantity</th><th className="pb-2">As of</th><th className="pb-2 text-center">Actions</th></tr></thead>
             <tbody className="divide-y divide-border">
-              {openingBalances.map((b: any) => (<tr key={b.id}><td className="py-2">{b.balance_kind}</td><td className="py-2 font-mono">{b.entity_key}</td><td className="py-2 text-right">{formatCurrency(Number(b.amount || 0))}</td><td className="py-2 text-right">{formatWeight(Number(b.quantity || 0))}</td><td className="py-2">{b.as_of?.slice(0, 10)}</td></tr>))}
+              {openingBalances.map((b: any) => (<tr key={b.id}><td className="py-2">{b.balance_kind}</td><td className="py-2 font-mono">{b.entity_key}</td><td className="py-2 text-right">{formatCurrency(Number(b.amount || 0))}</td><td className="py-2 text-right">{formatWeight(Number(b.quantity || 0))}</td><td className="py-2">{b.as_of?.slice(0, 10)}</td><td className="py-2 text-center">
+                {b.balance_kind === "stock" ? (
+                  <span className="text-[10px] text-muted-foreground" title="Stock openings are edited from the Stock page">Stock page</span>
+                ) : (
+                  <span className="flex items-center justify-center gap-1">
+                    <button type="button" onClick={() => { setObEditTarget(b); setObEditAmount(String(b.amount ?? "")); setObEditDate(String(b.as_of ?? "").slice(0, 10)) }} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+                    <button type="button" onClick={() => setObDeleteTarget(b)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                  </span>
+                )}
+              </td></tr>))}
             </tbody></table></div>
           <p className="text-[11px] text-muted-foreground mt-2">These rows are evidence only until report readers honor them. The import tab now saves mapped CSV rows into Masters or opening balances.</p>
         </div>
       )}
+      <Modal open={!!obEditTarget} onClose={() => setObEditTarget(null)} title="Edit Opening Balance" description="Statements and balances use this opening from now on.">
+        <div className="space-y-3">
+          <Field id="ob-amount" label="Amount (PKR)" required>
+            <input type="number" value={obEditAmount} onChange={(e) => setObEditAmount(e.target.value)} className={inputClass} />
+          </Field>
+          <Field id="ob-date" label="As of date">
+            <input type="date" value={obEditDate} onChange={(e) => setObEditDate(e.target.value)} className={inputClass} />
+          </Field>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setObEditTarget(null)} className="px-4 py-2 rounded-lg bg-card border border-border text-xs font-semibold cursor-pointer">Cancel</button>
+            <button type="button" disabled={obBusy} onClick={() => void handleEditOpeningBalance()} className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-60">{obBusy ? "Saving…" : "Save changes"}</button>
+          </div>
+        </div>
+      </Modal>
+      <ConfirmDialog
+        open={!!obDeleteTarget}
+        title="Delete this opening balance?"
+        description="Statements and balances will no longer include this opening amount."
+        confirmLabel="Delete Opening"
+        pending={obBusy}
+        onConfirm={() => void handleDeleteOpeningBalance()}
+        onCancel={() => setObDeleteTarget(null)}
+      />
+
       {/* Tab 3: Spreadsheet Import Wizard */}
       {activeTab === "import" && (
         <div className="expensive-card p-6 space-y-6">

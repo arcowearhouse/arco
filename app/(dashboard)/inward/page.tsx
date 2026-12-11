@@ -9,7 +9,7 @@ import {
   Printer,
   FileText,
 } from "lucide-react"
-import { listInward, reverseInward, getInwardInitData } from "@/app/actions/inward"
+import { listInward, reverseInward, getInwardInitData, postInward, getInward, deleteInwardDraft } from "@/app/actions/inward"
 import { listGodowns, listProducts, listParties, listEmployees } from "@/app/actions/masters"
 import { getCompanySettings } from "@/app/actions/settings"
 import { InwardSlipPrint } from "@/components/print/inward-slip-print"
@@ -22,6 +22,7 @@ import {
   EmptyState,
   FilterBanner,
   ReversalDialog,
+  ConfirmDialog,
   getUrlFilter,
   isTodayISO,
 } from "@/components/erp-ui"
@@ -51,6 +52,10 @@ export default function InwardPage() {
   const [formError, setFormError] = React.useState("")
   const [formNotice, setFormNotice] = React.useState("")
   const [reversalTarget, setReversalTarget] = React.useState<IncomingGoodsVoucher | null>(null)
+  const [deleteTarget, setDeleteTarget] = React.useState<IncomingGoodsVoucher | null>(null)
+  const [isDeleting, setIsDeleting] = React.useState(false)
+  const [isPostingDraft, setIsPostingDraft] = React.useState(false)
+  const [editDraft, setEditDraft] = React.useState<any | null>(null)
   const [isReversing, setIsReversing] = React.useState(false)
   const [drillFilter, setDrillFilter] = React.useState<string | null>(null)
 
@@ -146,6 +151,34 @@ export default function InwardPage() {
 
   // Dialog callbacks: notice/warning banners + register reload; the
   // dialog itself opens the print viewer via onPrinted.
+  const handlePostDraft = async (v: IncomingGoodsVoucher) => {
+    if (isPostingDraft) return
+    setIsPostingDraft(true)
+    try {
+      const res = await postInward(v.id, postToken("inward:post", v.id))
+      if (!res.success) { setFormError(res.error ?? "Could not post the voucher."); return }
+      await handleDialogSaved(`${v.voucher_no} posted — stock added.`)
+    } finally { setIsPostingDraft(false) }
+  }
+
+  const handleEditDraft = async (v: IncomingGoodsVoucher) => {
+    const res = await getInward(v.id)
+    if (!res.success) { setFormError(res.error ?? "Could not load the draft for editing."); return }
+    setEditDraft(res.data)
+    setIsFormOpen(true)
+  }
+
+  const handleDeleteDraft = async () => {
+    if (!deleteTarget || isDeleting) return
+    setIsDeleting(true)
+    try {
+      const res = await deleteInwardDraft(deleteTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the draft."); setDeleteTarget(null); return }
+      setDeleteTarget(null)
+      await handleDialogSaved(`${deleteTarget.voucher_no} draft deleted.`)
+    } finally { setIsDeleting(false) }
+  }
+
   const handleDialogSaved = (notice: string, warning?: string) => {
     setFormNotice(notice)
     if (warning) setFormWarning(warning)
@@ -282,14 +315,45 @@ export default function InwardPage() {
                       >
                         <Printer className="h-4 w-4" />
                       </button>
+                      {v.status === "draft" && (
+                        <button
+                          type="button"
+                          onClick={() => void handlePostDraft(v)}
+                          disabled={isPostingDraft}
+                          className="px-2 py-1 rounded-md hover:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                          title="Post this draft: adds stock"
+                        >
+                          Post
+                        </button>
+                      )}
+                      {v.status === "draft" && (
+                        <button
+                          type="button"
+                          onClick={() => void handleEditDraft(v)}
+                          className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer"
+                          title="Edit this draft"
+                        >
+                          Edit
+                        </button>
+                      )}
+                      {v.status === "draft" && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(v)}
+                          className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer"
+                          title="Delete this draft"
+                        >
+                          Delete
+                        </button>
+                      )}
                       {v.status === "posted" && (
                         <button
                           type="button"
                           onClick={() => setReversalTarget(v)}
                           className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer"
-                          title="Reverse this posted voucher (requires a reason)"
+                          title="Delete this posted voucher — its stock is restored (requires a reason)"
                         >
-                          Reverse
+                          Delete
                         </button>
                       )}
                     </div>
@@ -385,7 +449,8 @@ export default function InwardPage() {
       )}
       <InwardDialog
         open={isFormOpen}
-        onClose={() => setIsFormOpen(false)}
+        onClose={() => { setIsFormOpen(false); setEditDraft(null) }}
+        editDraft={editDraft}
         godowns={godowns}
         products={products}
         parties={parties}
@@ -397,6 +462,15 @@ export default function InwardPage() {
         setOwners={setOwners}
         onSaved={handleDialogSaved}
         onPrinted={(v) => setSelectedVoucherForPrint(v)}
+      />
+      <ConfirmDialog
+        open={!!deleteTarget}
+        title="Delete this inward draft?"
+        description="This draft has not added any stock yet. Deleting it removes the entry completely."
+        confirmLabel="Delete Draft"
+        pending={isDeleting}
+        onConfirm={() => void handleDeleteDraft()}
+        onCancel={() => setDeleteTarget(null)}
       />
       <ReversalDialog
         open={!!reversalTarget}
