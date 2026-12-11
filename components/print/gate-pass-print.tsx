@@ -92,6 +92,13 @@ export function GatePassPrint(props: GatePassPrintProps) {
   const totalBags =
     props.totalBags !== undefined && props.totalBags !== null ? props.totalBags : sum(items, (i) => i.bags)
   const dateTime = [props.date, props.time].filter(Boolean).join("  ")
+  // Optional dispatch details (vehicle/driver/receiver/…) are no longer
+  // collected on the issue form (client change 2026-12-12). Print them
+  // only when a pass actually carries a value, so new passes do not
+  // show a block of "—" while older passes still print their details.
+  const has = (v?: string) => typeof v === "string" && v.trim() !== ""
+  const hasVehicleDetails =
+    has(props.vehicleNo) || has(props.driverName) || has(props.driverPhone) || has(props.transporter)
 
   return (
     <PrintDocument
@@ -103,27 +110,37 @@ export function GatePassPrint(props: GatePassPrintProps) {
         { label: "Date / Time", value: dateTime || undefined },
         { label: "Status", value: statusLabel },
         { label: "Godown", value: props.godown },
-        { label: "Order / Ref", value: props.orderRef },
+        ...(has(props.orderRef) ? [{ label: "Order / Ref", value: props.orderRef }] : []),
       ]}
     >
       <PrintSectionTitle>Customer / Receiver &amp; Destination</PrintSectionTitle>
       <PrintInfoGrid>
         <PrintField label="Customer" value={props.customerName} />
-        <PrintField label="Receiver" value={props.receiverName} />
-        <PrintField label="Receiver Contact" value={props.receiverContact} />
-        <PrintField label="Contact" value={props.customerPhone} />
+        {has(props.receiverName) ? <PrintField label="Receiver" value={props.receiverName} /> : null}
+        {has(props.receiverContact) ? (
+          <PrintField label="Receiver Contact" value={props.receiverContact} />
+        ) : null}
+        {has(props.customerPhone) ? <PrintField label="Contact" value={props.customerPhone} /> : null}
         <PrintField label="Destination" value={props.destination} />
-        <PrintField label="Delivery Address" value={props.address} />
-        <PrintField label="Dispatch Mode" value={props.dispatchMode} />
+        {has(props.address) ? <PrintField label="Delivery Address" value={props.address} /> : null}
+        {has(props.dispatchMode) ? (
+          <PrintField label="Dispatch Mode" value={props.dispatchMode} />
+        ) : null}
       </PrintInfoGrid>
 
-      <PrintSectionTitle>Vehicle &amp; Driver</PrintSectionTitle>
-      <PrintInfoGrid>
-        <PrintField label="Vehicle No." value={props.vehicleNo} />
-        <PrintField label="Driver Name" value={props.driverName} />
-        <PrintField label="Driver Contact" value={props.driverPhone} />
-        <PrintField label="Transporter" value={props.transporter} />
-      </PrintInfoGrid>
+      {hasVehicleDetails ? (
+        <>
+          <PrintSectionTitle>Vehicle &amp; Driver</PrintSectionTitle>
+          <PrintInfoGrid>
+            {has(props.vehicleNo) ? <PrintField label="Vehicle No." value={props.vehicleNo} /> : null}
+            {has(props.driverName) ? <PrintField label="Driver Name" value={props.driverName} /> : null}
+            {has(props.driverPhone) ? (
+              <PrintField label="Driver Contact" value={props.driverPhone} />
+            ) : null}
+            {has(props.transporter) ? <PrintField label="Transporter" value={props.transporter} /> : null}
+          </PrintInfoGrid>
+        </>
+      ) : null}
 
       <PrintSectionTitle>Items</PrintSectionTitle>
       <table className="print-table">
