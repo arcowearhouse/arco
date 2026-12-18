@@ -15,8 +15,8 @@ import * as React from "react"
 import { Plus, CheckCircle2, Trash2 } from "lucide-react"
 import { postToken } from "@/lib/idempotency"
 import { createGatePassDraft, postGatePass, getGatePass, updateGatePassDraft } from "@/app/actions/gatepass"
-import { listGodowns, listProducts, listParties, listPackagingTypes, createParty, createGodown, createProduct, createPackagingType } from "@/app/actions/masters"
-import { InlineAdd, PARTY_FIELDS, GODOWN_FIELDS, PRODUCT_FIELDS, PACKAGING_FIELDS } from "@/components/print/inline-add"
+import { listGodowns, listProducts, listParties, createParty, createGodown, createProduct } from "@/app/actions/masters"
+import { InlineAdd, PARTY_FIELDS, GODOWN_FIELDS, PRODUCT_FIELDS } from "@/components/print/inline-add"
 import type { GatePassItem, Godown, Product, Party } from "@/lib/types/database"
 import { formatWeight, formatBags } from "@/lib/utils"
 import { kgPerBag } from "@/lib/dialog-calcs"
@@ -56,14 +56,12 @@ export function GatePassDialog({
   products,
   customers,
   owners,
-  packagingTypes,
   summaryRows,
   approvalRequired,
   setGodowns,
   setProducts,
   setCustomers,
   setOwners,
-  setPackagingTypes,
   onSaved,
   onPrinted,
   editDraft,
@@ -99,7 +97,8 @@ export function GatePassDialog({
 }) {
   const [customerId, setCustomerId] = React.useState("")
   const [godownId, setGodownId] = React.useState("")
-  const [destination, setDestination] = React.useState("")
+  /** Manual gate pass number; empty = system assigns one automatically. */
+  const [gatePassNo, setGatePassNo] = React.useState("")
   const [notes, setNotes] = React.useState("")
   const [items, setItems] = React.useState<{
     productId: string
@@ -111,16 +110,25 @@ export function GatePassDialog({
   }[]>([{ productId: "", bags: 0, netWeight: 0, remarks: "", ownerId: "", packagingTypeId: "" }])
   const [error, setError] = React.useState("")
   const [isPending, setIsPending] = React.useState(false)
+  const [isSavingDraft, setIsSavingDraft] = React.useState(false)
   const [showPostConfirm, setShowPostConfirm] = React.useState(false)
   const [draftPass, setDraftPass] = React.useState<GatePassRow | null>(null)
   const postGuard = React.useRef(false)
+  // Ref guard (not just disabled state) so a fast double-click on
+  // Save can never create two drafts before React re-renders.
+  const saveGuard = React.useRef(false)
+  // Draft created by a confirm-post attempt whose posting then failed
+  // (e.g. stock guard): a retry must update THAT draft, not create a
+  // second one — with a manual Gate Pass No the second create would
+  // also fail as "already used" by the user's own failed attempt.
+  const createdDraftIdRef = React.useRef<string | null>(null)
 
   React.useEffect(() => {
     if (!open) return
     if (editDraft) {
       setCustomerId(editDraft.customer_id)
       setGodownId(editDraft.godown_id)
-      setDestination(editDraft.destination ?? "")
+      setGatePassNo(editDraft.pass_no ?? "")
       setNotes(editDraft.notes ?? "")
       setItems(
         (editDraft.items?.length ? editDraft.items : [{ product_id: products[0]?.id ?? "", bags_count: 0, net_weight_kg: 0 }]).map((it) => ({
@@ -134,6 +142,8 @@ export function GatePassDialog({
       )
       setError("")
       setIsPending(false)
+      setIsSavingDraft(false)
+      createdDraftIdRef.current = null
       setShowPostConfirm(false)
       setDraftPass(null)
       return
@@ -142,18 +152,20 @@ export function GatePassDialog({
     const targetGodown = godowns.find((g) => g.code === "GDN-02") ?? godowns[0]
     setCustomerId(customers[0]?.id ?? "")
     setGodownId(targetGodown?.id ?? "")
-    setDestination("")
+    setGatePassNo("")
     setNotes("")
     setItems([{
       productId: finishedProds[0]?.id ?? products[0]?.id ?? "",
-      bags: 20,
-      netWeight: 1000,
-      remarks: "Certified seed bags",
+      bags: 0,
+      netWeight: 0,
+      remarks: "",
       ownerId: "",
-      packagingTypeId: packagingTypes[0]?.id ?? ""
+      packagingTypeId: ""
     }])
     setError("")
     setIsPending(false)
+    setIsSavingDraft(false)
+    createdDraftIdRef.current = null
     setShowPostConfirm(false)
     setDraftPass(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -181,24 +193,29 @@ export function GatePassDialog({
   const draftPayload = () => ({
     customerId,
     godownId,
-    destination: destination.trim() || undefined,
+    gatePassNo: gatePassNo.trim() || undefined,
+    // Delivery destination, bag type and packaging remarks were
+    // removed from the form (client change): new passes send none
+    // of them. Editing an old draft silently carries its existing
+    // values (held in item state / editDraft) so history is kept.
+    ...(editDraft ? { destination: editDraft.destination ?? undefined } : {}),
     notes: notes || undefined,
     items: items.map((it) => ({
       productId: it.productId,
       bags: Number(it.bags),
       netWeightKg: Number(it.netWeight),
-      remarks: it.remarks,
+      ...(editDraft
+        ? { remarks: it.remarks || undefined, packagingTypeId: it.packagingTypeId || undefined }
+        : {}),
       partyId: it.ownerId || undefined,
-      packagingTypeId: it.packagingTypeId || undefined,
     })),
   })
 
   const handleIssueGatePass = (e: React.FormEvent) => {
     e.preventDefault()
-    if (isPending) return
+    if (isPending || isSavingDraft || saveGuard.current) return
     if (!customerId) return setError("Select the customer / receiver before issuing a gate pass.")
     if (!godownId) return setError("Select the dispatch godown so stock is deducted from the right place.")
-    if (!destination.trim()) return setError("Destination is required so the pass states where the goods are going.")
     for (let i = 0; i < items.length; i++) {
       const item = items[i]
       if (!item.productId) return setError(`Line ${i + 1}: select a product.`)
@@ -229,11 +246,11 @@ export function GatePassDialog({
     })
     setDraftPass({
       id: `gp-${Date.now()}`,
-      pass_no: "",
+      pass_no: gatePassNo.trim(),
       date: new Date().toISOString(),
       customer_id: customerId,
       customer_name: selectedCust?.name,
-      destination: destination || undefined,
+      destination: editDraft?.destination ?? undefined,
       godown_id: godownId,
       godown_name: selectedGodown?.name,
       vehicle_no: "",
@@ -250,7 +267,7 @@ export function GatePassDialog({
   }
 
   const handleSaveDraft = async () => {
-    if (isPending) return
+    if (isPending || isSavingDraft || saveGuard.current || postGuard.current) return
     if (!customerId) return setError("Select the customer / receiver before saving a draft.")
     if (!godownId) return setError("Select the dispatch godown before saving a draft.")
     for (let i = 0; i < items.length; i++) {
@@ -258,7 +275,8 @@ export function GatePassDialog({
       if (!isPositive(Number(items[i].netWeight))) return setError(`Line ${i + 1}: net weight must be greater than zero before saving a draft.`)
     }
     setError("")
-    setIsPending(true)
+    saveGuard.current = true
+    setIsSavingDraft(true)
     try {
       if (editDraft) {
         const updated = await updateGatePassDraft(editDraft.id, draftPayload())
@@ -266,7 +284,7 @@ export function GatePassDialog({
           setError(updated.error ?? "Could not save the gate pass changes.")
           return
         }
-        await onSaved(`${editDraft.pass_no ?? "Gate pass"} updated — still a draft, nothing has been deducted yet.`)
+        await onSaved(`${(updated.data as any)?.pass_no || gatePassNo.trim() || editDraft.pass_no || "Gate pass"} updated — still a draft, nothing has been deducted yet.`)
         onClose()
         return
       }
@@ -278,7 +296,8 @@ export function GatePassDialog({
       await onSaved(`${(created.data as any).pass_no ?? "Gate pass"} saved as a draft — nothing has been deducted yet. Post it from the register when ready.`)
       onClose()
     } finally {
-      setIsPending(false)
+      setIsSavingDraft(false)
+      saveGuard.current = false
     }
   }
 
@@ -288,14 +307,22 @@ export function GatePassDialog({
     setIsPending(true)
     try {
       let created: { success: boolean; data?: any; error?: string }
-      if (editDraft) {
+      if (!editDraft && createdDraftIdRef.current) {
+        const updated = await updateGatePassDraft(createdDraftIdRef.current, draftPayload())
+        if (!updated.success) {
+          setShowPostConfirm(false)
+          setError(updated.error ?? "Could not save the gate pass changes.")
+          return
+        }
+        created = { success: true, data: { id: createdDraftIdRef.current, pass_no: (updated.data as any)?.pass_no || gatePassNo.trim() } }
+      } else if (editDraft) {
         const updated = await updateGatePassDraft(editDraft.id, draftPayload())
         if (!updated.success) {
           setShowPostConfirm(false)
           setError(updated.error ?? "Could not save the gate pass changes.")
           return
         }
-        created = { success: true, data: { id: editDraft.id, pass_no: editDraft.pass_no } }
+        created = { success: true, data: { id: editDraft.id, pass_no: gatePassNo.trim() || editDraft.pass_no } }
       } else {
         created = await createGatePassDraft(draftPayload())
         if (!created.success || !(created.data as any)?.id) {
@@ -305,6 +332,7 @@ export function GatePassDialog({
           setError(created.error ?? "Could not create the gate pass draft.")
           return
         }
+        createdDraftIdRef.current = (created.data as any).id
       }
       const duplicateWarning = (created.data as any)?.duplicateOrderRefWarning as string | undefined
       const posted = await postGatePass((created.data as any).id, postToken("gatepass:post", (created.data as any).id))
@@ -387,8 +415,13 @@ export function GatePassDialog({
             </div>
 
             <div>
-              <label className="block font-medium text-foreground mb-1" htmlFor="delivery-destination">Delivery Destination *</label>
-              <input id="delivery-destination" type="text" value={destination} onChange={(e) => setDestination(e.target.value)} placeholder="e.g. Sahiwal Regional Depot" className={inputClass} />
+              <label className="block font-medium text-foreground mb-1" htmlFor="gate-pass-no">Gate Pass No</label>
+              <input id="gate-pass-no" type="text" value={gatePassNo} onChange={(e) => setGatePassNo(e.target.value)} placeholder="Leave empty for auto number" className={inputClass} />
+              <p className="mt-1 break-words text-muted-foreground">
+                {editDraft
+                  ? "This is the gate pass number on record — change it only if it is wrong."
+                  : "Enter the gate pass number manually, or leave it empty and the system will assign one automatically."}
+              </p>
             </div>
 
             <div>
@@ -456,33 +489,13 @@ export function GatePassDialog({
                       </select> <InlineAdd label="Party" fields={PARTY_FIELDS} createAction={async (v) => createParty({ code: v.code, name: v.name, type: v.type || "customer" })} onCreated={async (id) => { const r = await listParties(); if (r.success && Array.isArray(r.data)) { const list = r.data as any[]; setOwners(list); } handleItemChange(idx, "ownerId", id); }} /></div>
                     </div>
 
-                    <div>
-                      <label className="block text-[10px] text-muted-foreground mb-0.5" htmlFor={`bag-type-${idx}`}>Bag type</label>
-                      <div className="flex flex-wrap items-start gap-2"><select id={`bag-type-${idx}`}
-                        value={item.packagingTypeId}
-                        onChange={(e) => handleItemChange(idx, "packagingTypeId", e.target.value)}
-                        className="flex-1 min-w-0 px-2 py-1.5 rounded-md bg-background border border-border text-foreground"
-                      >
-                        <option value="">No specific type</option>
-                        {packagingTypes.map((t: any) => (
-                          <option key={t.id} value={t.id}>
-                            {t.name}
-                          </option>
-                        ))}
-                      </select> <InlineAdd label="Packaging" fields={PACKAGING_FIELDS} createAction={async (v) => createPackagingType({ code: v.code, name: v.name })} onCreated={async (id) => { const r = await listPackagingTypes(); if (r.success && Array.isArray(r.data)) { const list = r.data as any[]; setPackagingTypes(list); } handleItemChange(idx, "packagingTypeId", id); }} /></div>
-                    </div>
-
-                    <div className="sm:col-span-2 flex items-center gap-2">
-                      <div className="flex-1">
-                        <label className="block text-[10px] text-muted-foreground mb-0.5" htmlFor={`packaging-remarks-${idx}`}>Packaging Remarks</label>
-                        <input id={`packaging-remarks-${idx}`} type="text" value={item.remarks} onChange={(e) => handleItemChange(idx, "remarks", e.target.value)} placeholder="e.g. 50kg PP Green Bags" className="w-full px-2 py-1.5 rounded-md bg-background border border-border text-foreground" />
-                      </div>
-                      {items.length > 1 && (
-                        <button type="button" onClick={() => handleRemoveItem(idx)} className="mt-3.5 p-1 text-destructive hover:bg-destructive/10 rounded cursor-pointer">
+                    {items.length > 1 && (
+                      <div className="flex items-end justify-end">
+                        <button type="button" onClick={() => handleRemoveItem(idx)} className="p-1 text-destructive hover:bg-destructive/10 rounded cursor-pointer" title="Delete Row">
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
-                      )}
-                    </div>
+                      </div>
+                    )}
                     <div className="sm:col-span-2 text-[11px] text-muted-foreground">
                       Line {idx + 1}: <strong className="text-foreground">{formatWeight(Number(item.netWeight) || 0)}</strong>
                       {Number(item.bags) > 0 && (
@@ -509,10 +522,11 @@ export function GatePassDialog({
 
           <div className="flex items-center justify-end gap-3 pt-2">
             <button type="button" onClick={onClose} className={secondaryButtonClass}>Cancel</button>
-            <button type="button" onClick={() => void handleSaveDraft()} disabled={isPending} className="px-5 py-2 rounded-lg bg-card border border-border text-foreground text-xs font-bold cursor-pointer disabled:opacity-60">
-              {editDraft ? "Save changes" : "Save as draft"}
+            <button type="button" onClick={() => void handleSaveDraft()} disabled={isPending || isSavingDraft} className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-card border border-border text-foreground text-xs font-bold cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed">
+              {isSavingDraft ? <SubmitSpinner /> : null}
+              <span>{isSavingDraft ? "Saving…" : editDraft ? "Save changes" : "Save as draft"}</span>
             </button>
-            <button type="submit" disabled={isPending} className={primaryButtonClass}>
+            <button type="submit" disabled={isPending || isSavingDraft} className={primaryButtonClass}>
               {isPending ? <SubmitSpinner /> : <CheckCircle2 className="h-4 w-4" />}
               <span>{isPending ? "Authorizing…" : "Authorize & Deduct Stock"}</span>
             </button>
@@ -522,7 +536,7 @@ export function GatePassDialog({
       <ConfirmDialog
         open={showPostConfirm}
         title="Authorize this gate pass?"
-        description={draftPass ? (approvalRequired ? `Submitting will send ${draftPass.pass_no || "this pass"} for owner_admin approval — no stock moves until it is approved. A pass number is assigned on submission.` : `Posting will deduct ${formatWeight(draftPass.total_weight_kg)} (${formatBags(draftPass.total_bags)}) from ${draftPass.godown_name || "the dispatch godown"}. A pass number is assigned on posting. A posted pass can only be changed by reversal.`) : ""}
+        description={draftPass ? (approvalRequired ? `Submitting will send ${draftPass.pass_no || "this pass"} for owner_admin approval — no stock moves until it is approved.${draftPass.pass_no ? "" : " A pass number is assigned automatically."}` : `Posting will deduct ${formatWeight(draftPass.total_weight_kg)} (${formatBags(draftPass.total_bags)}) from ${draftPass.godown_name || "the dispatch godown"}.${draftPass.pass_no ? ` Gate Pass No ${draftPass.pass_no} will be used.` : " A pass number is assigned automatically."} A posted pass can only be changed by reversal.`) : ""}
         confirmLabel={approvalRequired ? "Submit for Approval" : "Authorize & Deduct Stock"}
         pending={isPending}
         onConfirm={handleConfirmPost}

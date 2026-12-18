@@ -99,6 +99,11 @@ export function GatePassPrint(props: GatePassPrintProps) {
   const has = (v?: string) => typeof v === "string" && v.trim() !== ""
   const hasVehicleDetails =
     has(props.vehicleNo) || has(props.driverName) || has(props.driverPhone) || has(props.transporter)
+  // Destination / bag type / packaging remarks are no longer
+  // collected: show them only when an older pass carries a value.
+  const showBagType = items.some((i) => has(i.bagType))
+  const showRemarks = items.some((i) => has(i.remarks))
+  const itemColCount = 6 + (showBagType ? 1 : 0) + (showRemarks ? 1 : 0)
 
   return (
     <PrintDocument
@@ -113,7 +118,9 @@ export function GatePassPrint(props: GatePassPrintProps) {
         ...(has(props.orderRef) ? [{ label: "Order / Ref", value: props.orderRef }] : []),
       ]}
     >
-      <PrintSectionTitle>Customer / Receiver &amp; Destination</PrintSectionTitle>
+      <PrintSectionTitle>
+        {has(props.destination) ? "Customer / Receiver & Destination" : "Customer / Receiver"}
+      </PrintSectionTitle>
       <PrintInfoGrid>
         <PrintField label="Customer" value={props.customerName} />
         {has(props.receiverName) ? <PrintField label="Receiver" value={props.receiverName} /> : null}
@@ -121,7 +128,7 @@ export function GatePassPrint(props: GatePassPrintProps) {
           <PrintField label="Receiver Contact" value={props.receiverContact} />
         ) : null}
         {has(props.customerPhone) ? <PrintField label="Contact" value={props.customerPhone} /> : null}
-        <PrintField label="Destination" value={props.destination} />
+        {has(props.destination) ? <PrintField label="Destination" value={props.destination} /> : null}
         {has(props.address) ? <PrintField label="Delivery Address" value={props.address} /> : null}
         {has(props.dispatchMode) ? (
           <PrintField label="Dispatch Mode" value={props.dispatchMode} />
@@ -152,13 +159,13 @@ export function GatePassPrint(props: GatePassPrintProps) {
             <th>Unit</th>
             <th className="print-col-number">Weight (kg)</th>
             <th className="print-col-number">Bags</th>
-            <th>Bag Type</th>
-            <th>Remarks</th>
+            {showBagType ? <th>Bag Type</th> : null}
+            {showRemarks ? <th>Remarks</th> : null}
           </tr>
         </thead>
         <tbody>
           {items.length === 0 ? (
-            <EmptyRow colSpan={8} label="No items recorded on this gate pass." />
+            <EmptyRow colSpan={itemColCount} label="No items recorded on this gate pass." />
           ) : (
             items.map((item, idx) => (
               <tr key={idx}>
@@ -171,8 +178,8 @@ export function GatePassPrint(props: GatePassPrintProps) {
                 <td>{text(item.unit)}</td>
                 <td className="print-col-number">{fmtNum(item.weightKg ?? item.grossWeightKg)}</td>
                 <td className="print-col-number">{fmtNum(item.bags)}</td>
-                <td>{text(item.bagType, "")}</td>
-                <td>{text(item.remarks, "")}</td>
+                {showBagType ? <td>{text(item.bagType, "")}</td> : null}
+                {showRemarks ? <td>{text(item.remarks, "")}</td> : null}
               </tr>
             ))
           )}
@@ -186,8 +193,8 @@ export function GatePassPrint(props: GatePassPrintProps) {
             <td />
             <td className="print-col-number">{fmtNum(totalWeight)}</td>
             <td className="print-col-number">{fmtNum(totalBags)}</td>
-            <td />
-            <td />
+            {showBagType ? <td /> : null}
+            {showRemarks ? <td /> : null}
           </tr>
         </tfoot>
       </table>

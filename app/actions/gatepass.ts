@@ -27,10 +27,12 @@ import { getCompanySettings } from "./settings";
  *
  * Flow: createGatePassDraft -> postGatePass -> reverseGatePass(reason)
  *                                        \-> returnGatePass(...)
- * - Pass numbers are generated server-side via the doc_numbering sequence
- *   (series "gatepass", prefix "GP"); a client-supplied pass number is
- *   never accepted, and a number is never reused — reversed/returned
- *   passes keep their number forever.
+ * - Pass numbers: the form may supply a manual Gate Pass No, stored
+ *   in the existing unique pass_no column; when left empty the number
+ *   is generated server-side via the doc_numbering sequence (series
+ *   "gatepass", prefix "GP"). A number is never reused —
+ *   reversed/returned passes keep their number forever, and a manual
+ *   number already in use is rejected with a clear error.
  * - Posting deducts stock exactly once (atomic_stock_transition:
  *   one transaction, voucher-row lock, clientToken idempotency)
  *   and is blocked per line/godown by the stock guard:
@@ -334,12 +336,17 @@ export async function getGatePass(id: string): Promise<ActionResult> {
 export async function createGatePassDraft(input: {
   customerId: string;
   godownId: string;
+  /** Manual Gate Pass No; empty/absent = auto-generated number. */
+  gatePassNo?: string;
   /** Optional: a pass may be saved and posted with no vehicle/driver. */
   vehicleNo?: string;
   driverName?: string;
   driverPhone?: string;
   transporter?: string;
-  destination?: string;
+  // Delivery destination is no longer collected (client change): a
+  // new pass stores none. The column stays (nullable) and
+  // updateGatePassDraft still accepts the old value so editing an
+  // old draft preserves its history.
   orderRef?: string;
   date?: string;
   notes?: string;
@@ -356,15 +363,18 @@ export async function createGatePassDraft(input: {
     bags: number;
     netWeightKg: number;
     grossWeightKg?: number;
-    remarks?: string;
     /** Owner of this line's stock; omit for company-owned stock. */
     partyId?: string;
-    /** Bag type for this line; omit when no specific type applies. */
-    packagingTypeId?: string;
+    // Bag type / packaging remarks are no longer collected: new
+    // lines store neither (updateGatePassDraft preserves old ones).
   }[];
 }): Promise<ActionResult> {
   try {
     if (!input?.customerId || !input?.godownId) return fail("customerId and godownId are required");
+    const manualPassNo = input.gatePassNo?.trim() || undefined;
+    if (manualPassNo && manualPassNo.length > 50) {
+      return fail("Gate Pass No is too long (maximum 50 characters).");
+    }
     // vehicleNo / driverName are intentionally NOT required here: a pass
     // may be saved and posted with neither. customerId, godownId and at
     // least one item line remain required, exactly as before.
@@ -378,6 +388,23 @@ export async function createGatePassDraft(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    // Manual Gate Pass No must be unique (pass_no is UNIQUE NOT NULL):
+    // reject a duplicate up front with a clear error, before any
+    // auto number is consumed. The insert below also maps a unique
+    // violation (two saves racing) to the same message.
+    if (manualPassNo) {
+      const { data: dupe, error: dupeError } = await supabase
+        .from("gate_passes")
+        .select("id")
+        .eq("pass_no", manualPassNo)
+        .maybeSingle();
+      if (dupeError) return fail(dupeError.message);
+      if (dupe) {
+        return fail(
+          `Gate Pass No "${manualPassNo}" is already used. Enter a different gate pass number, or leave it empty for an automatic number.`,
+        );
+      }
+    }
     // Duplicate order-reference WARNING (non-blocking — duplicates may
     // be legitimate, e.g. one order split across passes). A lookup
     // failure degrades to no warning, never to a blocked creation.
@@ -398,7 +425,21 @@ export async function createGatePassDraft(input: {
         duplicateOrderRefWarning = undefined;
       }
     }
-    const passNo = await nextDocNumber(supabase, "gatepass", "GP");
+    let passNo = manualPassNo ?? (await nextDocNumber(supabase, "gatepass", "GP"));
+    if (!manualPassNo) {
+      // A manual number may already occupy the next auto number
+      // (e.g. someone entered GP-000123 by hand): skip ahead instead
+      // of failing the save on the unique constraint.
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const { data: taken, error: takenError } = await supabase
+          .from("gate_passes")
+          .select("id")
+          .eq("pass_no", passNo)
+          .maybeSingle();
+        if (takenError || !taken) break;
+        passNo = await nextDocNumber(supabase, "gatepass", "GP");
+      }
+    }
     const totalBags = input.items.reduce((s, i) => s + i.bags, 0);
     const totalWeight = roundWeight(input.items.reduce((s, i) => s + i.netWeightKg, 0));
     let { data: pass, error } = await supabase
@@ -408,7 +449,7 @@ export async function createGatePassDraft(input: {
         date: input.date ?? new Date().toISOString(),
         customer_id: input.customerId,
         godown_id: input.godownId,
-        destination: input.destination ?? null,
+        destination: null,
         // Stored as "" when absent: gate_passes.vehicle_no / driver_name
         // are NOT NULL in supabase/schema.sql, so null would fail the
         // insert. "" renders as "—" in print (PrintField/text fallback)
@@ -433,6 +474,13 @@ export async function createGatePassDraft(input: {
       .select()
       .single();
     if (error) {
+      if (isUniqueViolation(error)) {
+        return fail(
+          manualPassNo
+            ? `Gate Pass No "${manualPassNo}" is already used. Enter a different gate pass number, or leave it empty for an automatic number.`
+            : "That gate pass number was just taken by another save. Nothing was saved — please save again for the next automatic number.",
+        );
+      }
       if (/column .* does not exist|could not find the '.*' column.*in the schema cache|schema cache/i.test(error.message)) {
         const retry = await supabase
           .from("gate_passes")
@@ -441,7 +489,7 @@ export async function createGatePassDraft(input: {
             date: input.date ?? new Date().toISOString(),
             customer_id: input.customerId,
             godown_id: input.godownId,
-            destination: input.destination ?? null,
+            destination: null,
             vehicle_no: input.vehicleNo?.trim() ?? "",
             driver_name: input.driverName?.trim() ?? "",
             driver_phone: input.driverPhone ?? null,
@@ -459,7 +507,16 @@ export async function createGatePassDraft(input: {
           })
           .select()
           .single();
-        if (retry.error) return fail(retry.error.message);
+        if (retry.error) {
+          if (isUniqueViolation(retry.error)) {
+            return fail(
+              manualPassNo
+                ? `Gate Pass No "${manualPassNo}" is already used. Enter a different gate pass number, or leave it empty for an automatic number.`
+                : "That gate pass number was just taken by another save. Nothing was saved — please save again for the next automatic number.",
+            );
+          }
+          return fail(retry.error.message);
+        }
         pass = retry.data;
       } else {
         return fail(error.message);
@@ -473,9 +530,9 @@ export async function createGatePassDraft(input: {
       bags_count: item.bags,
       net_weight_kg: roundWeight(item.netWeightKg),
       gross_weight_kg: roundWeight(item.grossWeightKg ?? item.netWeightKg),
-      remarks: item.remarks ?? null,
+      remarks: null,
       party_id: item.partyId ?? null,
-      packaging_type_id: item.packagingTypeId ?? null,
+      packaging_type_id: null,
     }));
     const { error: iError } = await supabase.from("gate_pass_items").insert(lines);
     if (iError) {
@@ -528,6 +585,11 @@ export async function updateGatePassDraft(
   input: {
     customerId: string;
     godownId: string;
+    /** Manual Gate Pass No; empty/absent keeps the existing number. */
+    gatePassNo?: string;
+    /** Preserve-only: no longer collected on the form; when sent
+     *  (the dialog passes the old draft's value) it is kept, when
+     *  omitted the stored destination is left untouched. */
     destination?: string;
     notes?: string;
     items: {
@@ -549,12 +611,31 @@ export async function updateGatePassDraft(
       if (!item.productId) return fail("Every item needs a productId");
       if (item.bags < 0 || item.netWeightKg <= 0) return fail("Item bags must be >= 0 and net weight must be > 0");
     }
+    const manualPassNo = input.gatePassNo?.trim() || undefined;
+    if (manualPassNo && manualPassNo.length > 50) {
+      return fail("Gate Pass No is too long (maximum 50 characters).");
+    }
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
     const { data: existing } = await supabase.from("gate_passes").select("id, pass_no, status").eq("id", id).maybeSingle();
     if (!existing) return fail("Gate pass not found");
     if (existing.status !== "draft") return fail("Only a draft gate pass can be edited — delete a posted pass and issue a new one instead");
+    // A changed manual number must not collide with another pass.
+    if (manualPassNo && manualPassNo !== existing.pass_no) {
+      const { data: dupe, error: dupeError } = await supabase
+        .from("gate_passes")
+        .select("id")
+        .eq("pass_no", manualPassNo)
+        .neq("id", id)
+        .maybeSingle();
+      if (dupeError) return fail(dupeError.message);
+      if (dupe) {
+        return fail(
+          `Gate Pass No "${manualPassNo}" is already used on another gate pass. Enter a different gate pass number.`,
+        );
+      }
+    }
     const totalBags = input.items.reduce((s, i) => s + i.bags, 0);
     const totalWeight = roundWeight(input.items.reduce((s, i) => s + i.netWeightKg, 0));
     const { data: pass, error } = await supabase
@@ -562,7 +643,8 @@ export async function updateGatePassDraft(
       .update({
         customer_id: input.customerId,
         godown_id: input.godownId,
-        destination: input.destination ?? null,
+        ...(manualPassNo ? { pass_no: manualPassNo } : {}),
+        ...(input.destination !== undefined ? { destination: input.destination ?? null } : {}),
         notes: input.notes ?? null,
         total_bags: totalBags,
         total_weight_kg: totalWeight,
@@ -571,7 +653,14 @@ export async function updateGatePassDraft(
       .eq("status", "draft")
       .select()
       .single();
-    if (error) return fail(error.message);
+    if (error) {
+      if (manualPassNo && isUniqueViolation(error)) {
+        return fail(
+          `Gate Pass No "${manualPassNo}" is already used on another gate pass. Enter a different gate pass number.`,
+        );
+      }
+      return fail(error.message);
+    }
     const { error: delError } = await supabase.from("gate_pass_items").delete().eq("gate_pass_id", id);
     if (delError) return fail(delError.message);
     const lines = input.items.map((item) => ({
@@ -590,8 +679,8 @@ export async function updateGatePassDraft(
       action: "update",
       entityType: "gate_passes",
       entityId: id,
-      voucherNo: existing.pass_no,
-      after: { total_bags: totalBags, total_weight_kg: totalWeight },
+      voucherNo: manualPassNo ?? existing.pass_no,
+      after: { pass_no: manualPassNo ?? existing.pass_no, total_bags: totalBags, total_weight_kg: totalWeight },
       userId: gate.actor.userId,
       userEmail: gate.actor.email,
     });
