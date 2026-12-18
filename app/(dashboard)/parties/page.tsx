@@ -4,7 +4,8 @@
  * Parties — one page for a party's whole lifecycle.
  *
  * Tabs (deep-linkable with ?tab=, see TAB_PARAM below):
- * - Directory: create / edit / deactivate / reactivate parties. Uses the
+ * - Directory: create / edit / delete parties (reactivate for
+ *   already-inactive rows). Uses the
  *   existing party actions in app/actions/masters — the same fields as
  *   the Masters parties tab (code, name, type, contact, phone, address,
  *   notes, opening balance + balance type, tax ID, registration no.).
@@ -33,7 +34,7 @@ import * as React from "react"
 import { Suspense } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import {
-  listParties, createParty, updateParty, deactivateParty, reactivateParty,
+  listParties, createParty, updateParty, deleteParty, reactivateParty,
 } from "@/app/actions/masters"
 import {
   getPartyStatement, createPartyAdjustment, listOpeningBalances,
@@ -188,8 +189,9 @@ function PartiesPageInner() {
   const [dirSearch, setDirSearch] = React.useState("")
   const [dirShowInactive, setDirShowInactive] = React.useState(true)
   const [showNew, setShowNew] = React.useState(false)
-  const [deactTarget, setDeactTarget] = React.useState<PartyRow | null>(null)
-  const [deactPending, setDeactPending] = React.useState(false)
+  const [deleteTarget, setDeleteTarget] = React.useState<PartyRow | null>(null)
+  const [deletePending, setDeletePending] = React.useState(false)
+  const deleteGuard = React.useRef(false)
   const emptyForm = {
     code: "", name: "", type: "customer", contact: "", phone: "",
     address: "", notes: "", opening: 0, balanceType: "receivable",
@@ -283,14 +285,27 @@ function PartiesPageInner() {
     } finally { setPending(false) }
   }
 
-  async function handleToggleActive(p: PartyRow, reactivate: boolean) {
-    setDeactPending(true)
+  async function handleReactivate(p: PartyRow) {
+    const res = await reactivateParty(p.id)
+    if (!res.success) { setError(res.error ?? "Could not reactivate party."); return }
+    setNotice(`Party ${p.name} reactivated.`)
+    await loadData()
+  }
+
+  async function handleDeleteParty() {
+    if (!deleteTarget || deletePending || deleteGuard.current) return
+    deleteGuard.current = true
+    setDeletePending(true)
+    setError(""); setNotice("")
     try {
-      const res = reactivate ? await reactivateParty(p.id) : await deactivateParty(p.id)
-      if (!res.success) { setError(res.error ?? "Could not change party status."); return }
-      setNotice(`Party ${p.name} ${reactivate ? "reactivated" : "deactivated"}.`)
-      setDeactTarget(null); await loadData()
-    } finally { setDeactPending(false) }
+      const res = await deleteParty(deleteTarget.id)
+      if (!res.success) { setError(res.error ?? "Could not delete party."); setDeleteTarget(null); return }
+      setNotice(`Party ${deleteTarget.name} deleted.`)
+      setDeleteTarget(null); await loadData()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not delete party.")
+      setDeleteTarget(null)
+    } finally { setDeletePending(false); deleteGuard.current = false }
   }
 
   // ---------------- Statement ----------------
@@ -488,9 +503,8 @@ function PartiesPageInner() {
                       <td className="py-3 text-center">
                         <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold uppercase">{pty.is_active === false ? "Inactive" : "Active"}</span>
                         <button type="button" onClick={() => openEdit(pty)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
-                        {pty.is_active !== false
-                          ? (<button type="button" onClick={() => setDeactTarget(pty)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Deactivate</button>)
-                          : (<button type="button" onClick={() => handleToggleActive(pty, true)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Reactivate</button>)}
+                        {pty.is_active === false && (<button type="button" onClick={() => handleReactivate(pty)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Reactivate</button>)}
+                        <button type="button" disabled={deletePending} onClick={() => setDeleteTarget(pty)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer disabled:opacity-50">Delete</button>
                       </td>
                     </tr>
                   ))}
@@ -644,14 +658,14 @@ function PartiesPageInner() {
       )}
 
       <ConfirmDialog
-        open={deactTarget !== null}
-        title={`Deactivate ${deactTarget?.name ?? ""}?`}
-        description="The party stays in history and ledgers. It can be reactivated from this page."
-        confirmLabel="Deactivate"
-        pending={deactPending}
+        open={deleteTarget !== null}
+        title={`Delete party ${deleteTarget?.name ?? ""}?`}
+        description="This permanently deletes the party and its opening balance. If invoices, receipts, purchases, payments, ledger or other entries use this party, the delete is blocked and those entries are named — delete them first, then retry."
+        confirmLabel="Delete party"
+        pending={deletePending}
         destructive
-        onConfirm={() => deactTarget && handleToggleActive(deactTarget, false)}
-        onCancel={() => setDeactTarget(null)}
+        onConfirm={handleDeleteParty}
+        onCancel={() => setDeleteTarget(null)}
       />
     </div>
   )
