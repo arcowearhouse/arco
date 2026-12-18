@@ -65,6 +65,7 @@ import {
 } from "@/lib/calc/finance-valuation";
 import {
   clearMastersCache,
+  listEmployees,
   listGodowns,
   listProducts,
   listParties,
@@ -2140,6 +2141,25 @@ export async function createExpenseCategory(input: {
   const gate = await requireWrite(db);
   if ("error" in gate) return fail(gate.error);
   if (!input.name?.trim()) return fail("Expense category name is required.");
+  // Case-insensitive duplicate guard: "Fuel" and "fuel" are the same
+  // category (the table's UNIQUE(name) alone would allow both). The
+  // Daybook inline "+ New" form checks its loaded list first and
+  // auto-selects the existing row; this is the server backstop.
+  const { data: existingCats, error: dupError } = await db
+    .from("expense_categories")
+    .select("id, name, is_active")
+    .ilike("name", input.name.trim().replace(/[%_\\]/g, "\\$&"));
+  if (dupError) return fail(`Could not check for an existing category: ${dupError.message}`);
+  const duplicate = (existingCats ?? []).find(
+    (c: any) => String(c.name).trim().toLowerCase() === input.name.trim().toLowerCase(),
+  );
+  if (duplicate) {
+    return fail(
+      duplicate.is_active === false
+        ? `Expense category "${duplicate.name}" already exists but is inactive — reactivate it on the Masters page.`
+        : `Expense category "${duplicate.name}" already exists.`,
+    );
+  }
   const { data, error: iError } = await db
     .from("expense_categories")
     .insert({
@@ -2253,6 +2273,201 @@ export async function reactivateExpenseCategory(id: string): Promise<ActionResul
   return setExpenseCategoryActive(id, true);
 }
 
+// ------------------------------------------------- daybook daily wages
+//
+// A daily-wage expense paid from the Daybook must also show in the
+// Employee section, without moving cash twice. The linked record is an
+// employee_advances row with status 'recovered' and
+// recovered_amount = amount: it is the only employee-side table the
+// Employees page lists per payment (Advances tab: employee, date,
+// amount, recovered, status), it posts no cash of its own (the expense
+// posting is the single cash-out), an already-'recovered' row is never
+// deducted again by a payroll run or the payroll estimate (both only
+// read status 'open'), and it never enters P&L payroll cost. A
+// payroll_periods row was rejected for this: a live period blocks that
+// month's real payroll run for the employee, and an approved/paid one
+// would double-count the wage in P&L next to the expense.
+//
+// There is no expense_id column on employee_advances and no
+// employee_id on expenses, so the link lives in the advance's notes
+// marker below (no SQL needed). RLS note: employee_advances
+// insert/update is Owner/Admin + HR/payroll, so an Accountant saving a
+// wage expense gets a clear failure and NO expense is left behind
+// (create compensates by deleting the just-made draft; edit/delete
+// sync the wage row first and abort on failure).
+
+const wageMarker = (expenseId: string) => `[daybook-expense:${expenseId}]`;
+
+/** True for a real calendar date in YYYY-MM-DD (optionally followed by a time). */
+function isValidExpenseDate(value: string): boolean {
+  const day = value.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const parsed = new Date(`${day}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === day;
+}
+
+async function findWageAdvances(
+  db: Db, expenseId: string,
+): Promise<{ rows: any[]; error?: string }> {
+  const { data, error } = await db
+    .from("employee_advances")
+    .select("*")
+    .ilike("notes", `%${wageMarker(expenseId)}%`)
+    .order("created_at", { ascending: false });
+  if (error) return { rows: [], error: error.message };
+  return { rows: data ?? [] };
+}
+
+async function findWageAdvance(db: Db, expenseId: string): Promise<any | null> {
+  const { rows } = await findWageAdvances(db, expenseId);
+  return rows.find((r) => r.status !== "reversed") ?? rows[0] ?? null;
+}
+
+/**
+ * Update one advance and VERIFY a row came back: under RLS an UPDATE
+ * the policy refuses (e.g. an Accountant, who may read advances but
+ * not write them) returns zero rows with NO error, so trusting the
+ * error alone would report a wage edit/reversal that never happened.
+ */
+async function updateAdvanceVerified(
+  db: Db, id: string, patch: Record<string, unknown>,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const { data, error } = await db
+    .from("employee_advances").update(patch).eq("id", id).select("id");
+  if (error) return { ok: false, error: error.message };
+  if (!data || data.length !== 1) {
+    return { ok: false, error: "the database refused the update (missing permission for employee advances)" };
+  }
+  return { ok: true };
+}
+
+/**
+ * Create/update/remove the Employee-section record for a wage expense.
+ * employeeId null removes it (status 'reversed' — employee_advances
+ * has no DELETE grant, and a reversed row stays as the audit trail).
+ * Idempotent: re-syncing the same expense updates the same row.
+ */
+async function syncWageAdvance(
+  db: Db,
+  input: {
+    expenseId: string;
+    expenseNo: string;
+    employeeId: string | null;
+    amount: number;
+    date: string;
+    userId: string;
+  },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const found = await findWageAdvances(db, input.expenseId);
+  if (found.error) return { ok: false, error: found.error };
+  const existing = found.rows[0] ?? null;
+  if (!input.employeeId) {
+    // Reverse every linked row (a racing double-save could have made
+    // more than one), each verified — never leave a duplicate behind.
+    for (const row of found.rows) {
+      if (row.status === "reversed") continue;
+      const reversed = await updateAdvanceVerified(db, row.id, { status: "reversed" });
+      if (!reversed.ok) return reversed;
+    }
+    return { ok: true };
+  }
+  const { data: employee } = await db
+    .from("employees")
+    .select("id, is_active")
+    .eq("id", input.employeeId)
+    .maybeSingle();
+  if (!employee) return { ok: false, error: "The selected employee does not exist." };
+  const amount = roundMoney(input.amount);
+  const row = {
+    employee_id: input.employeeId,
+    date: input.date.slice(0, 10),
+    amount,
+    recovered_amount: amount,
+    status: "recovered",
+    notes:
+      `Daily wage paid via Daybook expense ${input.expenseNo} ${wageMarker(input.expenseId)}` +
+      " — already paid from Daybook cash; not an advance to recover.",
+    created_by: input.userId,
+  };
+  if (existing) {
+    const updated = await updateAdvanceVerified(db, existing.id, row);
+    if (!updated.ok) return updated;
+    // Collapse any duplicate linked rows from a racing double-save.
+    for (const dup of found.rows.slice(1)) {
+      if (dup.status === "reversed") continue;
+      const reversed = await updateAdvanceVerified(db, dup.id, { status: "reversed" });
+      if (!reversed.ok) return reversed;
+    }
+    return { ok: true };
+  }
+  const { data: inserted, error } = await db
+    .from("employee_advances").insert(row).select("id");
+  if (error) return { ok: false, error: error.message };
+  if (!inserted || inserted.length !== 1) {
+    return { ok: false, error: "the database refused the insert (missing permission for employee advances)" };
+  }
+  return { ok: true };
+}
+
+/** The wage link of one expense, for the Daybook edit dialog prefill. */
+export async function getDaybookExpenseWage(expenseId: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireSignedIn(db);
+  if (!gate.ok) return fail(gate.error);
+  if (!expenseId) return fail("id is required.");
+  const found = await findWageAdvances(db, expenseId);
+  if (found.error) return fail(`Could not check the daily-wage record: ${found.error}`);
+  const advance = found.rows.find((r) => r.status !== "reversed") ?? null;
+  if (!advance) return { success: true, data: null };
+  return {
+    success: true,
+    data: {
+      employeeId: advance.employee_id,
+      amount: Number(advance.amount) || 0,
+      date: String(advance.date ?? "").slice(0, 10),
+    },
+  };
+}
+
+/**
+ * Tail of createExpense (both insert paths): record the linked daily
+ * wage in the Employee section. If that write fails (e.g. an
+ * Accountant, whom RLS keeps out of employee_advances), the just-made
+ * draft is deleted again so no expense is left claiming a wage the
+ * Employee section never received — the user fixes the cause and
+ * re-saves the whole entry.
+ */
+async function finishCreateExpense(
+  db: Db,
+  expense: any,
+  input: { wageEmployeeId?: string | null; date?: string },
+  amount: number,
+  userId: string,
+): Promise<ActionResult> {
+  if (input.wageEmployeeId) {
+    const synced = await syncWageAdvance(db, {
+      expenseId: expense.id, expenseNo: expense.expense_no,
+      employeeId: input.wageEmployeeId, amount,
+      date: input.date ?? String(expense.date ?? new Date().toISOString()),
+      userId,
+    });
+    if (!synced.ok) {
+      const { data: removed, error: removeError } = await db
+        .from("expenses").delete().eq("id", expense.id).eq("status", "draft").select("id");
+      const draftGone = !removeError && removed?.length === 1;
+      return fail(
+        `Expense ${draftGone ? "not saved" : `saved as draft ${expense.expense_no} but NOT posted`}: ` +
+        `the daily wage could not be recorded in Employees (${synced.error}). ` +
+        "Recording a wage needs an Owner/Admin or HR/payroll login." +
+        (draftGone ? "" : " Delete that draft before re-entering the wage."),
+      );
+    }
+    revalidatePath("/employees");
+  }
+  return { success: true, data: expense };
+}
+
 /**
  * Create a draft expense. settlement = 'paid' means cash/bank outflow on
  * posting; 'credit' means an unpaid payable (NO cash outflow on posting)
@@ -2275,6 +2490,13 @@ export async function createExpense(input: {
   description?: string;
   date?: string;
   clientToken?: string;
+  /**
+   * Daily wage / worker payment: also record the payment against this
+   * employee in the Employee section (see syncWageAdvance). The wage
+   * date is the expense `date`. Paid settlement only — a wage on
+   * credit has not reached the worker yet.
+   */
+  wageEmployeeId?: string | null;
 }): Promise<ActionResult> {
   const { db, error } = await getDb();
   if (!db) return fail(error);
@@ -2283,14 +2505,41 @@ export async function createExpense(input: {
   try {
     if (input.clientToken) {
       const existing = await byToken(db, "expenses", input.clientToken);
-      if (existing) return { success: true, data: existing };
+      if (existing) {
+        // Idempotent replay (double-click / retry): the expense exists,
+        // so just make sure its wage record matches — never a second one.
+        // A reversed expense is dead, though: re-syncing would resurrect
+        // its wage record in Employees for a payment that was undone.
+        if (input.wageEmployeeId && existing.status !== "reversed") {
+          const synced = await syncWageAdvance(db, {
+            expenseId: String(existing.id), expenseNo: String(existing.expense_no),
+            employeeId: input.wageEmployeeId,
+            amount: Number(existing.amount) || 0,
+            date: String(existing.date ?? new Date().toISOString()),
+            userId: gate.actor.userId,
+          });
+          if (!synced.ok) return fail(`Daily wage could not be recorded in Employees: ${synced.error}`);
+        }
+        return { success: true, data: existing };
+      }
     }
     const amount = pos(input.amount, "amount");
     if (amount === null) return fail("Expense amount must be > 0.");
     if (!input.categoryName?.trim() || !input.payee?.trim()) {
       return fail("Expense category and payee are required.");
     }
+    if (input.date !== undefined && !isValidExpenseDate(input.date)) {
+      return fail("Expense date must be a valid date (YYYY-MM-DD).");
+    }
     const settlement = input.settlement ?? "paid";
+    if (input.wageEmployeeId && settlement === "credit") {
+      return fail("A daily wage is paid to the worker now — it cannot be a credit expense. Choose 'Paid now'.");
+    }
+    if (input.wageEmployeeId) {
+      const { data: employee } = await db.from("employees").select("id")
+        .eq("id", input.wageEmployeeId).maybeSingle();
+      if (!employee) return fail("The selected employee does not exist.");
+    }
     // A credit expense with no vendor posts with zero ledger effect
     // yet shows as posted — a payable owed to nobody. Block it here.
     if (settlement === "credit" && !input.vendorId) {
@@ -2342,10 +2591,10 @@ export async function createExpense(input: {
         .select()
         .single();
       if (rError) return fail(rError.message);
-      return { success: true, data: retryData };
+      return finishCreateExpense(db, retryData, input, amount, gate.actor.userId);
     }
     if (iError) return fail(iError.message);
-    return { success: true, data };
+    return finishCreateExpense(db, data, input, amount, gate.actor.userId);
   } catch (err) {
     return fail(errMsg(err));
   }
@@ -2465,7 +2714,32 @@ export async function reverseExpense(id: string, reason: string): Promise<Action
       after: { status: "reversed" }, reason,
       userId: gate.actor.userId, userEmail: gate.actor.email,
     });
-    return { success: true, data: updated };
+    // A daily-wage expense also reverses its Employee-section record.
+    // Best-effort after the flip: the cash reversal is already written,
+    // so failing here would invite a retry and a second cash reversal.
+    const wage = await syncWageAdvance(db, {
+      expenseId: id, expenseNo: exp.expense_no, employeeId: null,
+      amount: Number(exp.amount) || 0, date: String(exp.date),
+      userId: gate.actor.userId,
+    });
+    if (!wage.ok) {
+      await logAudit(db, {
+        action: "reverse", entityType: "employee_advances", entityId: id,
+        voucherNo: exp.expense_no,
+        after: { wage_reversal_failed: wage.error }, reason,
+        userId: gate.actor.userId, userEmail: gate.actor.email,
+      });
+    }
+    revalidatePath("/employees");
+    return {
+      success: true,
+      data: wage.ok ? updated : {
+        ...updated,
+        wageWarning:
+          `its daily-wage record in Employees could not be reversed (${wage.error}) — ` +
+          "reverse it there manually (Employees → Advances).",
+      },
+    };
   } catch (err) {
     return fail(errMsg(err));
   }
@@ -2482,13 +2756,45 @@ export async function deleteExpenseDraft(id: string): Promise<ActionResult> {
     const { data: exp } = await db.from("expenses").select("id, expense_no, status").eq("id", id).maybeSingle();
     if (!exp) return fail("Expense not found.");
     if (exp.status !== "draft") return fail("Only a draft expense can be deleted — delete a posted expense to reverse its cash instead.");
-    const { error: dError } = await db.from("expenses").delete().eq("id", id).eq("status", "draft");
-    if (dError) return fail(dError.message);
+    // Reverse the linked daily-wage record first; if that write is
+    // refused (RLS role), keep the draft so nothing is left half-done.
+    const existingWage = await findWageAdvance(db, id);
+    const wage = await syncWageAdvance(db, {
+      expenseId: id, expenseNo: exp.expense_no, employeeId: null,
+      amount: 0, date: new Date().toISOString(), userId: gate.actor.userId,
+    });
+    if (!wage.ok) {
+      return fail(`Draft not deleted: its daily-wage record in Employees could not be reversed (${wage.error}).`);
+    }
+    const { data: deletedRows, error: deleteError } = await db
+      .from("expenses").delete().eq("id", id).eq("status", "draft").select("id");
+    const dError = deleteError ?? (
+      deletedRows?.length === 1 ? null
+        : { message: "Draft could not be deleted (missing delete permission)." }
+    );
+    if (dError) {
+      // The draft survived, so its wage record must too — restore it
+      // instead of leaving a wage expense with no Employee record.
+      if (existingWage && existingWage.status !== "reversed") {
+        const restored = await syncWageAdvance(db, {
+          expenseId: id, expenseNo: exp.expense_no,
+          employeeId: existingWage.employee_id,
+          amount: Number(existingWage.amount) || 0,
+          date: String(existingWage.date ?? new Date().toISOString()),
+          userId: gate.actor.userId,
+        });
+        if (!restored.ok) {
+          return fail(`${dError.message} (Its daily-wage record was reversed and could not be restored: ${restored.error}.)`);
+        }
+      }
+      return fail(dError.message);
+    }
     await logAudit(db, {
       action: "delete", entityType: "expenses", entityId: id,
       voucherNo: exp.expense_no, before: { status: "draft" },
       userId: gate.actor.userId, userEmail: gate.actor.email,
     });
+    revalidatePath("/employees");
     return { success: true, data: { id } };
   } catch (err) {
     return fail(errMsg(err));
@@ -2517,6 +2823,15 @@ export async function updateExpense(input: {
   paymentMethod?: "cash" | "bank";
   location?: string | null;
   description?: string | null;
+  /** Wage date (also the expense date). */
+  date?: string;
+  /**
+   * Daily-wage link: an employee id sets/moves it, null removes it,
+   * undefined keeps whatever link the draft already has (its amount
+   * and date still re-sync, so an amount edit can never desync the
+   * Employee-section record).
+   */
+  wageEmployeeId?: string | null;
 }): Promise<ActionResult> {
   const { db, error } = await getDb();
   if (!db) return fail(error);
@@ -2569,7 +2884,42 @@ export async function updateExpense(input: {
   if (input.paymentMethod !== undefined) patch.payment_method = input.paymentMethod;
   if (input.location !== undefined) patch.location = input.location?.trim() || null;
   if (input.description !== undefined) patch.description = input.description?.trim() || null;
-  if (Object.keys(patch).length === 0) return fail("Nothing to update.");
+  if (input.date !== undefined) patch.date = input.date;
+  if (Object.keys(patch).length === 0 && input.wageEmployeeId === undefined) return fail("Nothing to update.");
+  if (input.date !== undefined && !isValidExpenseDate(input.date)) {
+    return fail("Expense date must be a valid date (YYYY-MM-DD).");
+  }
+  // Daily-wage link: resolve the effective employee, then sync the
+  // Employee-section record BEFORE touching the draft — if that write
+  // is refused (RLS role) the edit aborts whole instead of leaving
+  // the two records disagreeing. If the draft update then fails, the
+  // wage record is synced back to its previous state (below).
+  const existingWage = await findWageAdvance(db, input.id);
+  const wageEmployeeId = input.wageEmployeeId !== undefined
+    ? input.wageEmployeeId
+    : (existingWage && existingWage.status !== "reversed" ? existingWage.employee_id : null);
+  if (wageEmployeeId && settlement === "credit") {
+    return fail("A daily wage is paid to the worker now — it cannot be a credit expense. Choose 'Paid now', or turn the daily-wage option off.");
+  }
+  const wageTouched = Boolean(wageEmployeeId || (existingWage && existingWage.status !== "reversed"));
+  if (wageTouched) {
+    const synced = await syncWageAdvance(db, {
+      expenseId: input.id, expenseNo: exp.expense_no,
+      employeeId: wageEmployeeId,
+      amount: amount ?? (Number(exp.amount) || 0),
+      date: input.date ?? String(exp.date),
+      userId: gate.actor.userId,
+    });
+    if (!synced.ok) {
+      return fail(`Expense not updated: its daily-wage record in Employees could not be updated (${synced.error}).`);
+    }
+  }
+  if (Object.keys(patch).length === 0) {
+    // Wage-link-only change: already synced above.
+    revalidatePath("/daybook");
+    revalidatePath("/employees");
+    return { success: true, data: exp };
+  }
   // A draft's balance is its full amount until it posts or is settled.
   if (amount !== undefined) patch.balance_amount = amount;
   const { data, error: uError } = await db
@@ -2578,7 +2928,21 @@ export async function updateExpense(input: {
     .eq("id", input.id)
     .select()
     .single();
-  if (uError) return fail(uError.message);
+  if (uError) {
+    if (wageTouched) {
+      const restored = await syncWageAdvance(db, {
+        expenseId: input.id, expenseNo: exp.expense_no,
+        employeeId: existingWage && existingWage.status !== "reversed" ? existingWage.employee_id : null,
+        amount: existingWage ? Number(existingWage.amount) || 0 : 0,
+        date: existingWage ? String(existingWage.date ?? exp.date) : String(exp.date),
+        userId: gate.actor.userId,
+      });
+      if (!restored.ok) {
+        return fail(`${uError.message} (Its daily-wage record in Employees was already changed and could not be restored: ${restored.error}.)`);
+      }
+    }
+    return fail(uError.message);
+  }
   await logAudit(db, {
     action: "update", entityType: "expenses", entityId: input.id,
     voucherNo: exp.expense_no, before: exp as Record<string, unknown>, after: patch,
@@ -2586,6 +2950,7 @@ export async function updateExpense(input: {
   });
   revalidatePath("/daybook");
   revalidatePath("/ledgers");
+  revalidatePath("/employees");
   return { success: true, data };
 }
 
@@ -3633,9 +3998,10 @@ export async function getDaybookInitData(filters: {
   cashAccounts: unknown[];
   parties: unknown[];
   expenseCategories: unknown[];
+  employees: unknown[];
 }>> {
   try {
-    const [cash, bank, online, all, ex, ca, pa, ec] = await Promise.all([
+    const [cash, bank, online, all, ex, ca, pa, ec, em] = await Promise.all([
       getDaybook({ accountKind: "cash", from: filters.from, to: filters.to }),
       getDaybook({ accountKind: "bank", from: filters.from, to: filters.to }),
       getDaybook({ accountKind: "online", from: filters.from, to: filters.to }),
@@ -3644,6 +4010,7 @@ export async function getDaybookInitData(filters: {
       listCashAccounts(),
       listParties(),
       listExpenseCategories(),
+      listEmployees(),
     ]);
     return ok({
       cash: cash.data,
@@ -3654,6 +4021,7 @@ export async function getDaybookInitData(filters: {
       cashAccounts: (Array.isArray(ca.data) ? ca.data : []) as any[],
       parties: (Array.isArray(pa.data) ? pa.data : []) as any[],
       expenseCategories: (Array.isArray(ec.data) ? ec.data : []) as any[],
+      employees: (Array.isArray(em.data) ? em.data : []) as any[],
     });
   } catch (e) {
     return fail(errMsg(e));

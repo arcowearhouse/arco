@@ -86,6 +86,7 @@ export default function DaybookPage() {
   const [isPending, setIsPending] = React.useState(false)
   const transferTokenRef = React.useRef<string | null>(null)
   const [expenseCategories, setExpenseCategories] = React.useState<any[]>([])
+  const [employees, setEmployees] = React.useState<any[]>([])
   const [printExpense, setPrintExpense] = React.useState<any | null>(null)
   const [expensePage, setExpensePage] = React.useState(1)
   const [totalExpenses, setTotalExpenses] = React.useState(0)
@@ -141,6 +142,7 @@ export default function DaybookPage() {
       setExpenses(Array.isArray(ex) ? ex : ((ex as any)?.rows ?? []))
       setTotalExpenses(Array.isArray(ex) ? ex.length : Number((ex as any)?.total ?? 0))
       setExpenseCategories(Array.isArray(ec) ? ec : [])
+      setEmployees(Array.isArray(data.employees) ? data.employees : [])
       const trRes = await listCashTransfers({ from: fromDate, to: toDate })
       if (trRes.success && Array.isArray(trRes.data)) setTransfers(trRes.data)
     } catch (err) {
@@ -204,7 +206,8 @@ export default function DaybookPage() {
     try {
       const res = await reverseExpense(expReverseTarget.id, `${reasonCode}: ${reason}`)
       if (!res.success) { setFormError(res.error ?? "Could not reverse the expense."); return }
-      setFormNotice(`Expense ${expReverseTarget.expense_no} deleted — its cash effect has been reversed.`)
+      const wageWarning = (res.data as any)?.wageWarning
+      setFormNotice(`Expense ${expReverseTarget.expense_no} deleted — its cash effect has been reversed.${wageWarning ? ` Warning: ${wageWarning}` : ""}`)
       setExpReverseTarget(null)
       await loadData()
     } finally { setExpReversing(false) }
@@ -367,10 +370,11 @@ export default function DaybookPage() {
 
       <DaybookExpenseDialog
         open={isExpenseModalOpen}
-        onClose={() => setIsExpenseModalOpen(false)}
+        onClose={() => { setIsExpenseModalOpen(false); void loadData() }}
         cashAccounts={cashAccounts}
         vendors={vendors}
         expenseCategories={expenseCategories}
+        employees={employees}
         recordCount={totalExpenses}
         onPosted={(notice, printRow) => {
           setFormNotice(notice)
@@ -428,11 +432,12 @@ export default function DaybookPage() {
       </div>
       <DaybookExpenseEditDialog
         open={!!editTarget}
-        onClose={() => setEditTarget(null)}
+        onClose={() => { setEditTarget(null); void loadData() }}
         expense={editTarget}
         cashAccounts={cashAccounts}
         vendors={vendors}
         expenseCategories={expenseCategories}
+        employees={employees}
         onSaved={(notice) => {
           setFormNotice(notice)
           void loadData()

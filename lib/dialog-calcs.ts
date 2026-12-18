@@ -1,7 +1,8 @@
 /**
- * Pure per-line computed values shown inside dialogs. These only
- * format numbers the form already has — they never change a posting,
- * a guard, or a stored value.
+ * Pure helpers used inside dialogs: per-line computed values (these
+ * only format numbers the form already has) plus small pure form
+ * classifications like isWageCategoryName. Kept free of server-action
+ * imports so they stay unit-testable.
  */
 
 /** A line's share of a total, as a whole percent (0 when total is 0). */
@@ -31,4 +32,10 @@ export function packingLineCharge(bags: number, ratePerBag: number): number {
 export function kgPerBag(packedKg: number, bags: number): number {
   if (!(bags > 0)) return 0
   return (Number(packedKg) || 0) / bags
+}
+
+/** Category names that mean worker wages — selecting one turns the
+ * Daybook daily-wage option on (the user can still turn it off). */
+export function isWageCategoryName(name: string): boolean {
+  return /wage|mazdoori|labou?r/i.test(name)
 }
