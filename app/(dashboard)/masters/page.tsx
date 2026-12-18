@@ -11,7 +11,7 @@ import {
   Tag,
   ListChecks,
 } from "lucide-react"
-import { listProducts, listGodowns, listMachines, listPackagingTypes, createProduct, deactivateProduct, reactivateProduct, deactivateGodown, reactivateGodown, deactivateMachine, reactivateMachine, deactivatePackagingType, reactivatePackagingType } from "@/app/actions/masters"
+import { listProducts, listGodowns, listMachines, listPackagingTypes, createProduct, deactivateProduct, reactivateProduct, deleteProduct, deactivateGodown, reactivateGodown, deactivateMachine, reactivateMachine, deactivatePackagingType, reactivatePackagingType } from "@/app/actions/masters"
 import { listExpenseCategories, deactivateExpenseCategory, reactivateExpenseCategory, listCashAccounts, deactivateCashAccount, reactivateCashAccount } from "@/app/actions/finance"
 import { listProcessingTypes, deactivateProcessingType, reactivateProcessingType } from "@/app/actions/processing-types"
 import { getStockLedger } from "@/app/actions/inventory"
@@ -50,6 +50,9 @@ export default function MastersPage() {
   const [showConfirm, setShowConfirm] = React.useState(false)
   const [draftProduct, setDraftProduct] = React.useState<Product | null>(null)
   const [toggleTarget, setToggleTarget] = React.useState<Product | null>(null)
+  const [deleteProductTarget, setDeleteProductTarget] = React.useState<Product | null>(null)
+  const [deleteProductPending, setDeleteProductPending] = React.useState(false)
+  const deleteProductGuard = React.useRef(false)
   const [referencedIds, setReferencedIds] = React.useState<Set<string>>(new Set())
   const [deactTarget, setDeactTarget] = React.useState<{ kind: string; id: string; name: string } | null>(null)
   // Every kind's add/edit lives in its own dialog now (POS pattern);
@@ -168,6 +171,23 @@ export default function MastersPage() {
     setFormNotice(`Product "${toggleTarget.name}" is now inactive (hidden from new vouchers, history kept).`)
     setToggleTarget(null)
     await loadData()
+  }
+
+  const handleDeleteProduct = async () => {
+    if (!deleteProductTarget || deleteProductPending || deleteProductGuard.current) return
+    deleteProductGuard.current = true
+    setDeleteProductPending(true)
+    setFormError(""); setFormNotice("")
+    try {
+      const res = await deleteProduct(deleteProductTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the product."); setDeleteProductTarget(null); return }
+      setFormNotice(`Product "${deleteProductTarget.name}" deleted.`)
+      setDeleteProductTarget(null)
+      await loadData()
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Could not delete the product.")
+      setDeleteProductTarget(null)
+    } finally { setDeleteProductPending(false); deleteProductGuard.current = false }
   }
 
   const handleReactivateOther = async (kind: string, row: any) => {
@@ -298,6 +318,7 @@ export default function MastersPage() {
                       <button type="button" onClick={() => setToggleTarget(p)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title={p.is_active ? "Deactivate" : "Reactivate product"}>
                         {p.is_active ? "Deactivate" : "Reactivate"}
                       </button>
+                      <button type="button" disabled={deleteProductPending} onClick={() => setDeleteProductTarget(p)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer disabled:opacity-50">Delete</button>
                     </td>
                   </tr>
                 ))}
@@ -507,6 +528,16 @@ export default function MastersPage() {
         destructive={toggleTarget?.is_active}
         onConfirm={handleConfirmToggle}
         onCancel={() => setToggleTarget(null)}
+      />
+      <ConfirmDialog
+        open={!!deleteProductTarget}
+        title={`Delete product "${deleteProductTarget?.name ?? ""}"?`}
+        description="This permanently deletes the product and its opening stock. If inward, gate pass, purchase, invoice or other entries use this product, the delete is blocked and those entries are named — delete them first, then retry."
+        confirmLabel="Delete product"
+        pending={deleteProductPending}
+        destructive
+        onConfirm={handleDeleteProduct}
+        onCancel={() => setDeleteProductTarget(null)}
       />
       <GodownFormDialog
         open={godownForm !== null}

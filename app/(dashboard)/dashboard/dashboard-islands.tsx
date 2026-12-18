@@ -25,8 +25,10 @@ import {
   Truck, Boxes, FileCheck2, Wallet, TrendingUp, AlertTriangle, ArrowUpRight, ArrowDownRight,
   CheckCircle2, Package, Building2,
 } from "lucide-react"
+import { useRouter } from "next/navigation"
 import { formatCurrency, formatWeight, formatBags } from "@/lib/utils"
-import { AlertBanner } from "@/components/erp-ui"
+import { AlertBanner, ConfirmDialog } from "@/components/erp-ui"
+import { deleteProduct } from "@/app/actions/masters"
 
 type Row = Record<string, any>
 const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0)
@@ -134,14 +136,47 @@ export function LowStockBanner({ lowCount }: { lowCount: number }) {
 }
 
 export function StockCard({ summary }: { summary: Row[] }) {
-  const byProduct = new Map<string, { name: string; total: number; low: boolean }>()
+  const router = useRouter()
+  const [deleteTarget, setDeleteTarget] = React.useState<{ id: string; name: string } | null>(null)
+  const [deletePending, setDeletePending] = React.useState(false)
+  const deleteGuard = React.useRef(false)
+  const [deleteError, setDeleteError] = React.useState("")
+  const [deletedIds, setDeletedIds] = React.useState<Set<string>>(new Set())
+
+  const byProduct = new Map<string, { id: string; name: string; total: number; low: boolean }>()
   for (const r of summary) {
-    const cur = byProduct.get(r.product_id) ?? { name: r.product_name, total: 0, low: false }
+    const cur = byProduct.get(r.product_id) ?? { id: r.product_id, name: r.product_name, total: 0, low: false }
     cur.total += num(r.balance_kg)
     cur.low = cur.low || !!r.below_min_stock
     byProduct.set(r.product_id, cur)
   }
-  const productRows = [...byProduct.values()]
+  const productRows = [...byProduct.values()].filter((item) => !deletedIds.has(item.id))
+
+  async function handleDeleteProduct() {
+    if (!deleteTarget || deletePending || deleteGuard.current) return
+    deleteGuard.current = true
+    setDeletePending(true)
+    setDeleteError("")
+    try {
+      const res = await deleteProduct(deleteTarget.id)
+      if (!res.success) {
+        setDeleteError(res.error ?? "Could not delete this product.")
+        setDeleteTarget(null)
+        return
+      }
+      // Hide the row at once, then refresh the server sections so
+      // stock/movements/godown figures drop the deleted product too.
+      setDeletedIds((prev) => new Set(prev).add(deleteTarget.id))
+      setDeleteTarget(null)
+      router.refresh()
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "Could not delete this product.")
+      setDeleteTarget(null)
+    } finally {
+      setDeletePending(false)
+      deleteGuard.current = false
+    }
+  }
 
   return (
     <div className="expensive-card p-5">
@@ -149,17 +184,29 @@ export function StockCard({ summary }: { summary: Row[] }) {
         <div><h2 className="text-sm font-bold text-foreground flex items-center gap-2"><Package className="h-4 w-4 text-emerald-500" />Stock by Product</h2></div>
         <Link href="/inventory" className="text-xs text-primary hover:underline font-semibold flex items-center gap-1">Full ledger <ArrowUpRight className="h-3.5 w-3.5" /></Link>
       </div>
-      <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[560px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2.5">Product / Grade</th><th className="pb-2.5 text-right">Available Weight</th><th className="pb-2.5 text-center">Status</th></tr></thead>
+      {deleteError && <div className="mb-3"><AlertBanner tone="error" message={deleteError} onDismiss={() => setDeleteError("")} /></div>}
+      <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[560px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2.5">Product / Grade</th><th className="pb-2.5 text-right">Available Weight</th><th className="pb-2.5 text-center">Status</th><th className="pb-2.5 text-center">Action</th></tr></thead>
         <tbody className="divide-y divide-border">
-          {productRows.length === 0 && <tr><td colSpan={3} className="py-8 text-center text-muted-foreground">No stock yet. Post an inward voucher.</td></tr>}
+          {productRows.length === 0 && <tr><td colSpan={4} className="py-8 text-center text-muted-foreground">No stock yet. Post an inward voucher.</td></tr>}
           {productRows.map((item) => (
-            <tr key={item.name} className="hover:bg-muted transition-colors">
+            <tr key={item.id} className="hover:bg-muted transition-colors">
               <td className="py-2.5 font-medium text-foreground">{item.name}</td>
               <td className="py-2.5 text-right font-bold text-foreground">{formatWeight(item.total)}</td>
               <td className="py-2.5 text-center">{item.low ? <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-600 dark:text-amber-400 text-[10px] font-semibold border border-amber-500/20"><AlertTriangle className="h-3 w-3" />Low Stock</span> : <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold border border-emerald-500/20"><CheckCircle2 className="h-3 w-3" />Normal</span>}</td>
+              <td className="py-2.5 text-center"><button type="button" disabled={deletePending} onClick={() => setDeleteTarget({ id: item.id, name: item.name })} className="px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer disabled:opacity-50">Delete</button></td>
             </tr>
           ))}
         </tbody></table></div>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={`Delete product "${deleteTarget?.name ?? ""}"?`}
+        description="This permanently deletes the product and its opening stock. If inward, gate pass, purchase, invoice or other entries use this product, the delete is blocked and those entries are named — delete them first, then retry."
+        confirmLabel="Delete product"
+        pending={deletePending}
+        destructive
+        onConfirm={handleDeleteProduct}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   )
 }

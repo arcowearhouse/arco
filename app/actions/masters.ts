@@ -11,8 +11,12 @@ import { logAudit } from "@/lib/audit";
  * packaging_types, employees).
  *
  * Rules enforced here (single-ledger / spec §3):
- * - Rows are NEVER deleted. A referenced master can only be deactivated
- *   (is_active = false); deactivation never touches ledger history.
+ * - Referenced masters are never deleted out from under history:
+ *   deleteProduct/deleteParty (client request, demo-data cleanup)
+ *   hard-delete ONLY when no transactional row references the master,
+ *   cascading just its opening/demo rows (see deleteMaster below);
+ *   otherwise they return a clear blocker list and delete nothing.
+ *   Deactivation (is_active = false) remains for history-keeping.
  * - Codes are unique per table (enforced by DB unique constraints); a
  *   duplicate code returns { success: false } instead of overwriting.
  * - Every action returns { success, data?, error? }. No action throws
@@ -212,6 +216,241 @@ async function reactivateRow(table: string, id: string): Promise<ActionResult> {
   } catch (e) {
     return fail(errMessage(e));
   }
+}
+
+// ---------------- Delete (products & parties) ----------------
+/**
+ * Hard delete for demo/entered-data cleanup (client request).
+ *
+ * Semantics — deliberately NOT a blind cascade:
+ * - Every table that references the master (RESTRICT or SET NULL FKs
+ *   in supabase/schema*.sql + migrations) is counted first. Any
+ *   transactional reference (inward/gate-pass/purchase/invoice lines,
+ *   production/machinery rows, party ledger, receipts/payments,
+ *   expenses, transfers, adjustments, non-opening stock-ledger rows…)
+ *   BLOCKS the delete: nothing is deleted and the error names each
+ *   blocker with its count, so the client deletes/reverses those
+ *   entries first (their own Edit/Delete buttons) and retries. This
+ *   keeps cash/ledger/stock balances from being silently corrupted
+ *   or orphaned (SET NULL history is treated as a blocker too).
+ * - The only rows deleted along with the master are opening/demo
+ *   rows that exist solely because of it: opening_balances of the
+ *   matching kind (stock for a product, party for a party) and, for
+ *   a product, stock_ledger rows whose voucher_type is an opening
+ *   type. A product showing on the dashboard only through opening
+ *   stock is therefore deletable in one click, stock included.
+ * - Deletes are verified by the rows PostgREST returns: under RLS a
+ *   denied DELETE returns zero rows with no error, so a zero-row
+ *   result is reported as blocked (delete policy missing) instead of
+ *   a false success. Cascade rows go first and are count-verified
+ *   before the master row is touched.
+ * - Reference tables/columns from migrations that may not be applied
+ *   live yet are skipped on missing-table/column errors only; any
+ *   other count error aborts the delete (never delete blind).
+ * - Owner/Admin only (MASTERS_WRITE), audit-logged with the deleted
+ *   row snapshot, cascaded counts and the optional reason.
+ */
+type RefCheck = { table: string; column: string; label: string };
+const OPENING_STOCK_VOUCHER_TYPES = ["opening", "opening_balance", "opening_stock", "demo", "seed"];
+
+const PRODUCT_REFS: RefCheck[] = [
+  { table: "incoming_goods_items", column: "product_id", label: "inward item(s)" },
+  { table: "gate_pass_items", column: "product_id", label: "gate pass item(s)" },
+  { table: "gate_pass_returns", column: "product_id", label: "gate pass return(s)" },
+  { table: "purchase_items", column: "product_id", label: "purchase item(s)" },
+  { table: "invoice_lines", column: "product_id", label: "invoice line(s)" },
+  { table: "recipes", column: "output_product_id", label: "recipe(s)" },
+  { table: "recipe_items", column: "product_id", label: "recipe item(s)" },
+  { table: "production_batch_inputs", column: "product_id", label: "production batch input(s)" },
+  { table: "production_batch_outputs", column: "product_id", label: "production batch output(s)" },
+  { table: "production_batches", column: "output_product_id", label: "production batch(es) as output" },
+  { table: "production_batches", column: "byproduct_product_id", label: "production batch(es) as by-product" },
+  { table: "machinery_jobs", column: "input_product_id", label: "machinery job(s) as input" },
+  { table: "machinery_jobs", column: "output_product_id", label: "machinery job(s) as output" },
+  { table: "machinery_jobs", column: "byproduct_product_id", label: "machinery job(s) as by-product" },
+  { table: "machinery_job_lines", column: "input_product_id", label: "machinery job line(s) as input" },
+  { table: "machinery_job_lines", column: "output_product_id", label: "machinery job line(s) as output" },
+  { table: "machinery_job_lines", column: "byproduct_product_id", label: "machinery job line(s) as by-product" },
+  { table: "packing_records", column: "output_product_id", label: "packing record(s) as output" },
+  { table: "packing_records", column: "source_product_id", label: "packing record(s) as source" },
+  { table: "godown_transfers", column: "product_id", label: "godown transfer(s)" },
+  { table: "stock_adjustments", column: "product_id", label: "stock adjustment(s)" },
+];
+
+const PARTY_REFS: RefCheck[] = [
+  { table: "incoming_goods", column: "party_id", label: "inward voucher(s)" },
+  { table: "incoming_goods", column: "owner_party_id", label: "inward voucher(s) as stock owner" },
+  { table: "gate_passes", column: "customer_id", label: "gate pass(es)" },
+  { table: "gate_pass_items", column: "party_id", label: "gate pass item(s)" },
+  { table: "gate_pass_returns", column: "party_id", label: "gate pass return(s)" },
+  { table: "purchases", column: "vendor_id", label: "purchase(s)" },
+  { table: "customer_invoices", column: "customer_id", label: "customer invoice(s)" },
+  { table: "customer_receipts", column: "customer_id", label: "customer receipt(s)" },
+  { table: "vendor_payments", column: "vendor_id", label: "vendor payment(s)" },
+  { table: "party_ledger", column: "party_id", label: "party ledger entr(ies)" },
+  { table: "expenses", column: "vendor_id", label: "expense(s)" },
+  { table: "machinery_jobs", column: "customer_id", label: "machinery job(s)" },
+  { table: "production_batches", column: "owner_party_id", label: "production batch(es) as stock owner" },
+  { table: "production_batches", column: "customer_id", label: "production batch(es) as customer" },
+  { table: "production_batch_inputs", column: "party_id", label: "production batch input(s)" },
+  { table: "packing_records", column: "party_id", label: "packing record(s)" },
+  { table: "godown_transfers", column: "party_id", label: "godown transfer(s)" },
+  { table: "stock_adjustments", column: "party_id", label: "stock adjustment(s)" },
+  { table: "stock_ledger", column: "party_id", label: "stock ledger entr(ies)" },
+];
+
+/** Missing table/column = that migration is not live yet; the FK
+ * cannot exist either, so skipping the check is safe. */
+function isMissingRelation(e: { code?: string; message?: string } | null): boolean {
+  if (!e) return false;
+  if (["42P01", "42703", "PGRST204", "PGRST205"].includes(e.code ?? "")) return true;
+  return /does not exist|could not find/i.test(e.message ?? "");
+}
+
+async function countRefs(
+  supabase: Db, refs: RefCheck[], id: string,
+): Promise<{ blockers: string[] } | { error: string }> {
+  const results = await Promise.all(refs.map(async (r) => {
+    const { count, error } = await supabase
+      .from(r.table).select("id", { count: "exact", head: true }).eq(r.column, id);
+    return { ...r, count: count ?? 0, error };
+  }));
+  const blockers: string[] = [];
+  for (const r of results) {
+    if (r.error) {
+      if (isMissingRelation(r.error)) continue;
+      return { error: `Could not check ${r.label} before deleting: ${r.error.message}` };
+    }
+    if (r.count > 0) blockers.push(`${r.count} ${r.label}`);
+  }
+  return { blockers };
+}
+
+async function deleteMaster(
+  table: "products" | "parties", id: string, reason?: string,
+): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await db();
+    const gate = await requireRole(supabase, MASTERS_WRITE);
+    if (!gate.ok) return fail(gate.error);
+    const { data: before, error: beforeError } = await supabase
+      .from(table).select("*").eq("id", id).maybeSingle();
+    if (beforeError) return fail(beforeError.message);
+    if (!before) return fail(table === "products" ? "Product not found." : "Party not found.");
+    const name = String((before as { name?: string }).name ?? id);
+    const noun = table === "products" ? "product" : "party";
+
+    const checked = await countRefs(supabase, table === "products" ? PRODUCT_REFS : PARTY_REFS, id);
+    if ("error" in checked) return fail(checked.error);
+    const blockers = [...checked.blockers];
+
+    // Opening rows: matching kind cascades, any other kind blocks.
+    const openingKind = table === "products" ? "stock" : "party";
+    const openingColumn = table === "products" ? "product_id" : "party_id";
+    let cascadeOpeningIds: string[] = [];
+    const { data: openings, error: openingsError } = await supabase
+      .from("opening_balances").select("id, balance_kind").eq(openingColumn, id);
+    if (openingsError && !isMissingRelation(openingsError)) {
+      return fail(`Could not check opening balances before deleting: ${openingsError.message}`);
+    }
+    for (const row of (openings ?? []) as { id: string; balance_kind: string }[]) {
+      if (row.balance_kind === openingKind) cascadeOpeningIds.push(row.id);
+      else blockers.push(`1 opening balance row of kind "${row.balance_kind}"`);
+    }
+
+    // Product only: non-opening stock-ledger rows block; opening-type
+    // rows cascade with the product.
+    let cascadeLedgerIds: string[] = [];
+    if (table === "products") {
+      const { count, error } = await supabase
+        .from("stock_ledger").select("id", { count: "exact", head: true })
+        .eq("product_id", id)
+        .not("voucher_type", "in", `(${OPENING_STOCK_VOUCHER_TYPES.map((t) => `"${t}"`).join(",")})`);
+      if (error && !isMissingRelation(error)) {
+        return fail(`Could not check stock ledger before deleting: ${error.message}`);
+      }
+      if ((count ?? 0) > 0) blockers.push(`${count} stock ledger entr(ies)`);
+      const { data: openingLedger, error: ledgerError } = await supabase
+        .from("stock_ledger").select("id").eq("product_id", id)
+        .in("voucher_type", OPENING_STOCK_VOUCHER_TYPES);
+      if (ledgerError && !isMissingRelation(ledgerError)) {
+        return fail(`Could not check opening stock before deleting: ${ledgerError.message}`);
+      }
+      cascadeLedgerIds = ((openingLedger ?? []) as { id: string }[]).map((r) => r.id);
+    }
+
+    if (blockers.length > 0) {
+      return fail(
+        `Cannot delete ${noun} "${name}" — it is used by ${blockers.join(", ")}. ` +
+        `Delete or reverse those entries first, then delete this ${noun}. Nothing was deleted.`,
+      );
+    }
+
+    // Cascade opening/demo rows first, count-verified: a zero-row
+    // delete under RLS means the delete policy is missing, and the
+    // master must not be touched on a false assumption.
+    const cascaded: Record<string, number> = {};
+    const cascadeSteps: { table: string; ids: string[]; label: string }[] = [
+      { table: "opening_balances", ids: cascadeOpeningIds, label: "opening balance row(s)" },
+      { table: "stock_ledger", ids: cascadeLedgerIds, label: "opening stock ledger entr(ies)" },
+    ];
+    const cascadeNote = () => Object.keys(cascaded).length
+      ? ` Its opening rows were already removed — fix the cause and retry the delete.`
+      : " Nothing was deleted.";
+    for (const step of cascadeSteps) {
+      if (step.ids.length === 0) continue;
+      const { data: deleted, error } = await supabase
+        .from(step.table).delete().in("id", step.ids).select("id");
+      if (error) return fail(`Could not delete ${step.label} for "${name}": ${error.message}.${cascadeNote()}`);
+      if (!deleted || deleted.length !== step.ids.length) {
+        return fail(
+          `Could not delete the ${step.label} for "${name}" — the database refused the delete ` +
+          `(missing delete permission).${cascadeNote()}`,
+        );
+      }
+      cascaded[step.table] = deleted.length;
+    }
+
+    const { data: deletedMaster, error: deleteError } = await supabase
+      .from(table).delete().eq("id", id).select("id");
+    if (deleteError) {
+      // 23503 = FK violation: a reference appeared (or exists outside
+      // the checked list) between the check and the delete.
+      if ((deleteError as { code?: string }).code === "23503") {
+        return fail(
+          `Cannot delete ${noun} "${name}" — other records still reference it. ` +
+          `Delete or reverse those entries first, then retry.${cascadeNote()}`,
+        );
+      }
+      return fail(`${deleteError.message}.${cascadeNote()}`);
+    }
+    if (!deletedMaster || deletedMaster.length !== 1) {
+      return fail(
+        `Could not delete ${noun} "${name}" — the database refused the delete ` +
+        `(missing delete permission).${Object.keys(cascaded).length ? " Its opening rows were already removed; retry after the permission is added." : " Nothing was deleted."}`,
+      );
+    }
+
+    await logAudit(supabase, {
+      action: "delete", entityType: table, entityId: id,
+      before: before as Record<string, unknown>,
+      after: { deleted: true, cascaded },
+      reason: reason?.trim() || null,
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidateMasters();
+    return ok({ id, name, cascaded });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+export async function deleteProduct(id: string, reason?: string): Promise<ActionResult> {
+  return deleteMaster("products", id, reason);
+}
+export async function deleteParty(id: string, reason?: string): Promise<ActionResult> {
+  return deleteMaster("parties", id, reason);
 }
 
 function nonNegNumber(v: unknown, field: string): number | null {
