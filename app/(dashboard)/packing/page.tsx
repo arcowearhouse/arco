@@ -126,9 +126,9 @@ function PackingPageInner() {
   const [productId, setProductId] = React.useState("")
   // Multi-line packing: one line per bag type. Batch packing still
   // writes a single line; this standalone form may write many.
-  const [packingLines, setPackingLines] = React.useState<{ key: number; packagingId: string; bags: number; packedKg: number }[]>([{ key: 1, packagingId: "", bags: 100, packedKg: 0 }])
-  const [damagedBags, setDamagedBags] = React.useState<number>(2)
-  const [packingRate, setPackingRate] = React.useState<number>(15)
+  const [packingLines, setPackingLines] = React.useState<{ key: number; packagingId: string; bags: number; packedKg: number }[]>([{ key: 1, packagingId: "", bags: 0, packedKg: 0 }])
+  const [damagedBags, setDamagedBags] = React.useState<number>(0)
+  const [packingRate, setPackingRate] = React.useState<number>(0)
   const [partyId, setPartyId] = React.useState("")
   const [processingType, setProcessingType] = React.useState("")
   const [netWeightKg, setNetWeightKg] = React.useState<number | null>(null)
@@ -229,7 +229,7 @@ function PackingPageInner() {
 
   React.useEffect(() => {
     if (packaging.length > 0 && !packingLines[0]?.packagingId) {
-      setPackingLines((lines) => lines.map((l, i) => (i === 0 ? { ...l, packagingId: packaging[0].id, bags: 100, packedKg: (packaging[0].capacity_kg ?? 50) * 100 } : l)))
+      setPackingLines((lines) => lines.map((l, i) => (i === 0 ? { ...l, packagingId: packaging[0].id, bags: 0, packedKg: 0 } : l)))
     }
     if (products.length > 0 && !productId) setProductId(products[0].id)
     if (processingTypes.length > 0 && !processingType) setProcessingType(processingTypes[0])

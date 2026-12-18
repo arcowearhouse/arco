@@ -42,7 +42,7 @@ export default function ProductionPage() {
   const [recipeCode, setRecipeCode] = React.useState("")
   const [recipeName, setRecipeName] = React.useState("")
   const [recipeOutputId, setRecipeOutputId] = React.useState("")
-  const [recipeYield, setRecipeYield] = React.useState<number>(92)
+  const [recipeYield, setRecipeYield] = React.useState<number>(0)
   const [recipeEffectiveFrom, setRecipeEffectiveFrom] = React.useState("")
   const [recipeItems, setRecipeItems] = React.useState<{ key: number; productId: string; ratioPct: number }[]>([{ key: 1, productId: "", ratioPct: 100 }])
   const [recipePending, setRecipePending] = React.useState(false)

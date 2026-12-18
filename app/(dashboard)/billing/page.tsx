@@ -58,7 +58,7 @@ export default function BillingPage() {
   const [receiptReverseTarget, setReceiptReverseTarget] = React.useState<any | null>(null)
   const [receiptReversing, setReceiptReversing] = React.useState(false)
   const [invCustomerId, setInvCustomerId] = React.useState("")
-  const [invDesc, setInvDesc] = React.useState("Service charges")
+  const [invDesc, setInvDesc] = React.useState("")
   const [invQty, setInvQty] = React.useState<number>(1)
   const [invPrice, setInvPrice] = React.useState<number>(0)
   const [invPending, setInvPending] = React.useState(false)

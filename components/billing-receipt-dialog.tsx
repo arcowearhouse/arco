@@ -57,7 +57,7 @@ export function BillingReceiptDialog({
 }) {
   const [customers, setCustomers] = React.useState<Party[]>(customersProp)
   const [customerId, setCustomerId] = React.useState("")
-  const [amount, setAmount] = React.useState<number>(100000)
+  const [amount, setAmount] = React.useState<number>(0)
   const [paymentMethod, setPaymentMethod] = React.useState<"cash" | "bank" | "online">("bank")
   const [receiptCashAccountId, setReceiptCashAccountId] = React.useState("")
   const [allocInvoiceId, setAllocInvoiceId] = React.useState("")
@@ -82,7 +82,7 @@ export function BillingReceiptDialog({
     setCustomers(customersProp)
     const firstCustomer = customersProp.find((c) => c.id === initialCustomerId) ?? customersProp[0]
     setCustomerId(firstCustomer?.id ?? "")
-    setAmount(100000)
+    setAmount(0)
     setPaymentMethod("bank")
     const firstAccount = cashAccounts.find((a) => a.account_kind === "bank") ?? cashAccounts[0]
     setReceiptCashAccountId(firstAccount?.id ?? "")

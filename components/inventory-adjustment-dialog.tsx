@@ -59,8 +59,8 @@ export function InventoryAdjustmentDialog({
       setProductId(products[0]?.id ?? "")
       setOwnerId("")
       setAfter("")
-      setReason("Physical recount & scale audit adjustment")
-      setApprover("Godown Supervisor Ali")
+      setReason("")
+      setApprover("")
       setError("")
       setPending(false)
     }

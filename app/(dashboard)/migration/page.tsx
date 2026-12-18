@@ -209,10 +209,10 @@ export default function MigrationPage() {
   React.useEffect(() => { setAsOfDate(new Date().toISOString().slice(0, 10)) }, [])
   const [openingGodownId, setOpeningGodownId] = React.useState("")
   const [openingProductId, setOpeningProductId] = React.useState("")
-  const [openingStockWeight, setOpeningStockWeight] = React.useState<number>(15000)
+  const [openingStockWeight, setOpeningStockWeight] = React.useState<number>(0)
   const [openingCash, setOpeningCash] = React.useState<number>(0)
   const [openingCashAccountId, setOpeningCashAccountId] = React.useState("")
-  const [openingNotes, setOpeningNotes] = React.useState("Audited spreadsheet carryover")
+  const [openingNotes, setOpeningNotes] = React.useState("")
 
   const [godowns, setGodowns] = React.useState<any[]>([])
   const [products, setProducts] = React.useState<any[]>([])
