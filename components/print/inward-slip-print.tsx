@@ -88,7 +88,7 @@ export function InwardSlipPrint(props: InwardSlipPrintProps) {
       meta={[
         { label: "Date / Time", value: dateTime || undefined },
         { label: "Godown", value: props.godown },
-        { label: "Nature / Type", value: props.nature },
+        { label: "Nature / Type", value: props.nature?.trim() ? props.nature : undefined },
       ]}
     >
       <PrintSectionTitle>Supplier / Source &amp; Transport</PrintSectionTitle>
@@ -98,7 +98,13 @@ export function InwardSlipPrint(props: InwardSlipPrintProps) {
         <PrintField label="Stock Owner" value={props.ownerType} />
         <PrintField label="Bilty / Transport Ref" value={props.biltyNo} />
         <PrintField label="Vehicle No." value={props.vehicleNo} />
-        <PrintField label="Driver Name" value={props.driverName} />
+        {/* Driver/nature/attachment are no longer collected: print
+            them only when an older voucher actually carries a value
+            (nature is in the meta row above, which drops empties;
+            attachment below is likewise conditional). */}
+        {props.driverName?.trim() ? (
+          <PrintField label="Driver Name" value={props.driverName} />
+        ) : null}
         <PrintField label="Vehicle Expense (PKR)" value={props.vehicleExpensePkr} />
         <PrintField label="By Hand / Delivered By" value={props.byHand} />
       </PrintInfoGrid>
@@ -160,7 +166,7 @@ export function InwardSlipPrint(props: InwardSlipPrintProps) {
           <p className="print-notes">{props.notes}</p>
         </>
       ) : null}
-      {props.attachmentUrl ? (
+      {props.attachmentUrl?.trim() ? (
         <p className="print-notes">
           Attachment:{" "}
           <a href={props.attachmentUrl} target="_blank" rel="noreferrer">

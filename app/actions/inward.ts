@@ -288,20 +288,16 @@ export async function createInwardDraft(input: {
   date?: string;
   biltyNo?: string;
   vehicleNo?: string;
-  driverName?: string;
-  driverPhone?: string;
   transportCompany?: string;
   notes?: string;
   /** Staff member who received the goods (free text). */
   receivedBy?: string;
   /** True when the goods were delivered by hand (no vehicle). */
   byHand?: boolean;
-  /** Free-text receiving classification. No classification list is
-   *  invented here — free text until the client confirms one. */
-  nature?: string;
-  /** Reference-only attachment link + note (never required). */
-  attachmentUrl?: string;
-  attachmentNote?: string;
+  // Driver name/contact, nature and attachment are no longer
+  // collected (client change): a new voucher stores none of them.
+  // The DB columns stay; updateInwardDraft still accepts the old
+  // values so editing an old draft preserves its history.
   /** Optional vehicle expense (PKR), record-only: stored on the voucher
    *  and shown on the register/print view, NEVER posted to finance,
    *  Daybook, cash, or any ledger. Empty/absent = no expense recorded.
@@ -399,7 +395,7 @@ export async function createInwardDraft(input: {
     const totalNet = roundWeight(lines.reduce((s, l) => s + l.net_weight_kg, 0));
     const totalValue = roundMoney(lines.reduce((s, l) => s + l.total_value, 0));
 
-    // New header columns (received_by / by_hand / nature, and now
+    // New header columns (received_by / by_hand, and now
     // vehicle_expense_pkr) and the line lot_no column need a live-DB
     // migration (see the STOCK-DASH report). Until it is applied,
     // degrade instead of breaking inward entirely: retry without the
@@ -414,8 +410,8 @@ export async function createInwardDraft(input: {
       godown_id: input.godownId,
       bilty_no: biltyNo ?? null,
       vehicle_no: input.vehicleNo ?? null,
-      driver_name: input.driverName ?? null,
-      driver_phone: input.driverPhone ?? null,
+      driver_name: null,
+      driver_phone: null,
       transport_company: input.transportCompany ?? null,
       status: "draft",
       total_bags: totalBags,
@@ -426,10 +422,7 @@ export async function createInwardDraft(input: {
       owner_party_id: input.ownerPartyId ?? null,
       received_by: input.receivedBy?.trim() ? input.receivedBy.trim() : null,
       by_hand: input.byHand ?? false,
-      nature: input.nature?.trim() ? input.nature.trim() : null,
       created_by: gate.actor.userId,
-      attachment_url: input.attachmentUrl?.trim() ? input.attachmentUrl.trim() : null,
-      attachment_note: input.attachmentNote?.trim() ? input.attachmentNote.trim() : null,
       // Record-only: this column is written here and nowhere else —
       // postInward/reverseInward never touch it and it is never fed
       // into the atomic stock transition or any finance/daybook write.
@@ -442,7 +435,7 @@ export async function createInwardDraft(input: {
     if (headerRes.error && isMissingColumn(headerRes.error.message)) {
       // First degrade only the newest column: if the live database
       // only lacks vehicle_expense_pkr, the rest of the voucher (incl.
-      // received_by / by_hand / nature) still saves in full.
+      // received_by / by_hand) still saves in full.
       const { vehicle_expense_pkr: _ve, ...noExpenseRow } = headerRow;
       void _ve;
       headerRes = await supabase.from("incoming_goods").insert(noExpenseRow).select().single();
@@ -452,18 +445,15 @@ export async function createInwardDraft(input: {
       } else if (isMissingColumn(headerRes.error.message)) {
         // Still a missing column: fall back to the pre-existing legacy
         // shape (the older new columns are missing too).
-        const { received_by: _rb, by_hand: _bh, nature: _n, attachment_url: _au, attachment_note: _an, created_by: _cb, ...legacyRow } = noExpenseRow;
+        const { received_by: _rb, by_hand: _bh, created_by: _cb, ...legacyRow } = noExpenseRow;
         void _rb;
         void _bh;
-        void _n;
-        void _au;
-        void _an;
         void _cb;
         headerRes = await supabase.from("incoming_goods").insert(legacyRow).select().single();
         if (!headerRes.error) {
           columnsWarning =
             "Vehicle expense was not saved: the live database does not have that column yet (migration pending). " +
-            "Received-by / by-hand / nature were also not saved: the live database does not have those columns yet (migration pending).";
+            "Received-by / by-hand were also not saved: the live database does not have those columns yet (migration pending).";
         }
       }
     }
@@ -539,6 +529,9 @@ export async function updateInwardDraft(
     godownId: string;
     biltyNo?: string;
     vehicleNo?: string;
+    /** Preserve-only: no longer collected on the form; when sent
+     *  (the dialog passes the old draft's values) they are kept,
+     *  when omitted the stored values are left untouched. */
     driverName?: string;
     driverPhone?: string;
     transportCompany?: string;
@@ -546,6 +539,8 @@ export async function updateInwardDraft(
     receivedBy?: string;
     byHand?: boolean;
     nature?: string;
+    attachmentUrl?: string;
+    attachmentNote?: string;
     vehicleExpensePkr?: number;
     isCustomerOwned?: boolean;
     ownerPartyId?: string;
@@ -616,8 +611,8 @@ export async function updateInwardDraft(
       godown_id: input.godownId,
       bilty_no: input.biltyNo?.trim() || null,
       vehicle_no: input.vehicleNo ?? null,
-      driver_name: input.driverName ?? null,
-      driver_phone: input.driverPhone ?? null,
+      ...(input.driverName !== undefined ? { driver_name: input.driverName || null } : {}),
+      ...(input.driverPhone !== undefined ? { driver_phone: input.driverPhone || null } : {}),
       transport_company: input.transportCompany ?? null,
       total_bags: totalBags,
       total_net_weight_kg: totalNet,
@@ -627,7 +622,15 @@ export async function updateInwardDraft(
       owner_party_id: input.ownerPartyId ?? null,
       received_by: input.receivedBy?.trim() ? input.receivedBy.trim() : null,
       by_hand: input.byHand ?? false,
-      nature: input.nature?.trim() ? input.nature.trim() : null,
+      ...(input.nature !== undefined
+        ? { nature: input.nature?.trim() ? input.nature.trim() : null }
+        : {}),
+      ...(input.attachmentUrl !== undefined
+        ? { attachment_url: input.attachmentUrl?.trim() ? input.attachmentUrl.trim() : null }
+        : {}),
+      ...(input.attachmentNote !== undefined
+        ? { attachment_note: input.attachmentNote?.trim() ? input.attachmentNote.trim() : null }
+        : {}),
       vehicle_expense_pkr:
         input.vehicleExpensePkr === undefined || input.vehicleExpensePkr === null
           ? null
@@ -641,11 +644,13 @@ export async function updateInwardDraft(
       .select()
       .single();
     if (hError && /column .* does not exist|could not find the '.*' column.*in the schema cache|schema cache/i.test(hError.message)) {
-      const { vehicle_expense_pkr: _ve, received_by: _rb, by_hand: _bh, nature: _n, ...legacyPatch } = headerPatch;
+      const { vehicle_expense_pkr: _ve, received_by: _rb, by_hand: _bh, nature: _n, attachment_url: _au, attachment_note: _an, ...legacyPatch } = headerPatch;
       void _ve;
       void _rb;
       void _bh;
       void _n;
+      void _au;
+      void _an;
       const retry = await supabase
         .from("incoming_goods")
         .update(legacyPatch)

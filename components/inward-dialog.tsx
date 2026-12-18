@@ -17,7 +17,6 @@ import { postToken } from "@/lib/idempotency"
 import { createInwardDraft, postInward, getInward, updateInwardDraft } from "@/app/actions/inward"
 import { listGodowns, listProducts, listParties, createParty, createGodown, createProduct } from "@/app/actions/masters"
 import { InlineAdd, PARTY_FIELDS, GODOWN_FIELDS, PRODUCT_FIELDS } from "@/components/print/inline-add"
-import { AttachmentFields } from "@/components/attachment-fields"
 import type { IncomingGoodsVoucher, IncomingGoodsItem, Godown, Product, Party } from "@/lib/types/database"
 import { formatWeight, formatBags, formatCurrency } from "@/lib/utils"
 import { AlertBanner, ConfirmDialog, SubmitSpinner, isPositive } from "@/components/erp-ui"
@@ -62,17 +61,12 @@ export function InwardDialog({
   const [ownerId, setOwnerId] = React.useState("")
   const [biltyNo, setBiltyNo] = React.useState("")
   const [vehicleNo, setVehicleNo] = React.useState("")
-  const [driverName, setDriverName] = React.useState("")
-  const [driverPhone, setDriverPhone] = React.useState("")
   /** Raw input text; empty = no expense recorded (never blocks save/post). */
   const [vehicleExpense, setVehicleExpense] = React.useState("")
   const [notes, setNotes] = React.useState("")
   const [inwardDate, setInwardDate] = React.useState("")
   const [receivedBy, setReceivedBy] = React.useState("")
   const [byHand, setByHand] = React.useState(false)
-  const [nature, setNature] = React.useState("")
-  const [attachmentUrl, setAttachmentUrl] = React.useState("")
-  const [attachmentNote, setAttachmentNote] = React.useState("")
   const [items, setItems] = React.useState<{
     productId: string
     bags: number
@@ -87,6 +81,9 @@ export function InwardDialog({
   const [showPostConfirm, setShowPostConfirm] = React.useState(false)
   const [draftVoucher, setDraftVoucher] = React.useState<IncomingGoodsVoucher | null>(null)
   const postGuard = React.useRef(false)
+  // Ref guard so a fast double/triple-click on Save-as-draft cannot
+  // create duplicate vouchers before React re-renders the disabled state.
+  const saveGuard = React.useRef(false)
 
   // Fresh create resets everything (defaults from the current master
   // lists, receipt date = today), so a reopened dialog never shows a
@@ -99,16 +96,11 @@ export function InwardDialog({
       setOwnerId(editDraft.owner_party_id ?? "")
       setBiltyNo(editDraft.bilty_no ?? "")
       setVehicleNo(editDraft.vehicle_no ?? "")
-      setDriverName(editDraft.driver_name ?? "")
-      setDriverPhone(editDraft.driver_phone ?? "")
       setVehicleExpense(editDraft.vehicle_expense_pkr != null ? String(editDraft.vehicle_expense_pkr) : "")
       setNotes(editDraft.notes ?? "")
       setInwardDate(String(editDraft.date ?? "").slice(0, 10))
       setReceivedBy(editDraft.received_by ?? "")
       setByHand(!!editDraft.by_hand)
-      setNature(editDraft.nature ?? "")
-      setAttachmentUrl(editDraft.attachment_url ?? "")
-      setAttachmentNote(editDraft.attachment_note ?? "")
       const draftItems = (editDraft.incoming_goods_items ?? editDraft.items ?? []) as any[]
       setItems(draftItems.length ? draftItems.map((it) => ({
         productId: it.product_id ?? "",
@@ -128,19 +120,14 @@ export function InwardDialog({
     setPartyId(parties[0]?.id ?? "")
     setGodownId(godowns[0]?.id ?? "")
     setOwnerId("")
-    setBiltyNo("BLT-9042")
-    setVehicleNo("TK-4812")
-    setDriverName("Muhammad Rashid")
-    setDriverPhone("0300-1234567")
+    setBiltyNo("")
+    setVehicleNo("")
     setVehicleExpense("")
-    setNotes("High-grade seasonal raw seed intake")
+    setNotes("")
     setInwardDate(new Date().toISOString().slice(0, 10))
-    setReceivedBy("Store Officer Tariq")
+    setReceivedBy("")
     setByHand(false)
-    setNature("Commercial Purchase")
-    setAttachmentUrl("")
-    setAttachmentNote("")
-    setItems([{ productId: products[0]?.id ?? "", bags: 100, grossWeight: 5050, tareWeight: 50, rate: 120, lotNo: "LOT-WHT-2026-01" }])
+    setItems([{ productId: products[0]?.id ?? "", bags: 0, grossWeight: 0, tareWeight: 0, rate: 0, lotNo: "" }])
     setError("")
     setIsPending(false)
     setIsSavingDraft(false)
@@ -220,22 +207,30 @@ export function InwardDialog({
     date: inwardDate ? `${inwardDate}T00:00:00.000Z` : undefined,
     biltyNo: biltyNo || undefined,
     vehicleNo: vehicleNo || undefined,
-    driverName: driverName || undefined,
-    driverPhone: driverPhone || undefined,
     vehicleExpensePkr: parsedVehicleExpense(),
     notes: notes || undefined,
     receivedBy: receivedBy || undefined,
     byHand,
-    nature: nature || undefined,
-    attachmentUrl: attachmentUrl || undefined,
-    attachmentNote: attachmentNote || undefined,
+    // Driver name/contact, nature and attachment were removed from
+    // the form (client change): new vouchers send none of them.
+    // Editing an old draft silently carries its existing values so
+    // its history is not destroyed.
+    ...(editDraft
+      ? {
+          driverName: editDraft.driver_name ?? undefined,
+          driverPhone: editDraft.driver_phone ?? undefined,
+          nature: editDraft.nature ?? undefined,
+          attachmentUrl: editDraft.attachment_url ?? undefined,
+          attachmentNote: editDraft.attachment_note ?? undefined,
+        }
+      : {}),
     isCustomerOwned: ownerId ? true : false,
     ownerPartyId: ownerId || undefined,
     items: draftPayloadItems(),
   })
 
   const handleSaveDraft = async () => {
-    if (isPending || isSavingDraft) return
+    if (isPending || isSavingDraft || saveGuard.current || postGuard.current) return
     if (!partyId) return setError("Select a supplier / source before saving a draft. Add one in Masters if the list is empty.")
     if (!godownId) return setError("Select the target godown before saving a draft.")
     if (!inwardDate) return setError("Select the receipt date before saving a draft.")
@@ -243,6 +238,7 @@ export function InwardDialog({
       return setError("Add at least one product line with a product and a gross weight greater than zero before saving a draft.")
     if (vehicleExpenseError()) return setError(vehicleExpenseError())
     setError("")
+    saveGuard.current = true
     setIsSavingDraft(true)
     try {
       if (editDraft) {
@@ -265,12 +261,13 @@ export function InwardDialog({
       onClose()
     } finally {
       setIsSavingDraft(false)
+      saveGuard.current = false
     }
   }
 
   const handleSubmitVoucher = (e: React.FormEvent) => {
     e.preventDefault()
-    if (isPending) return
+    if (isPending || isSavingDraft || saveGuard.current) return
     if (!partyId) return setError("Select a supplier / source before posting. Add one in Masters if the list is empty.")
     if (!godownId) return setError("Select the target godown that will receive this stock.")
     if (!inwardDate) return setError("Select the receipt date before posting.")
@@ -316,8 +313,8 @@ export function InwardDialog({
       godown_name: selectedGodown?.name,
       bilty_no: biltyNo || undefined,
       vehicle_no: vehicleNo || undefined,
-      driver_name: driverName || undefined,
-      driver_phone: driverPhone || undefined,
+      driver_name: editDraft?.driver_name ?? undefined,
+      driver_phone: editDraft?.driver_phone ?? undefined,
       status: "posted",
       total_bags: totalBags,
       total_net_weight_kg: totalNetWeight,
@@ -459,16 +456,6 @@ export function InwardDialog({
             </div>
 
             <div>
-              <label className="block font-medium text-foreground mb-1" htmlFor="driver-name">Driver Name</label>
-              <input id="driver-name" type="text" value={driverName} onChange={(e) => setDriverName(e.target.value)} placeholder="Driver name" className={inputClass} />
-            </div>
-
-            <div>
-              <label className="block font-medium text-foreground mb-1" htmlFor="driver-contact">Driver Contact</label>
-              <input id="driver-contact" type="text" value={driverPhone} onChange={(e) => setDriverPhone(e.target.value)} placeholder="0300-XXXXXXX" className={inputClass} />
-            </div>
-
-            <div>
               <label className="block font-medium text-foreground mb-1" htmlFor="vehicle-expense">Vehicle Expense (PKR)</label>
               <input id="vehicle-expense" type="number" min="0" step="0.01" value={vehicleExpense} onChange={(e) => setVehicleExpense(e.target.value)} placeholder="Optional" className={inputClass} />
               <p className="mt-1 break-words text-muted-foreground">Optional. Recorded on this voucher only — it is not posted to Daybook or cash.</p>
@@ -497,11 +484,6 @@ export function InwardDialog({
               )}
             </div>
 
-            <div>
-              <label className="block font-medium text-foreground mb-1" htmlFor="nature">Nature (free text)</label>
-              <input id="nature" type="text" value={nature} onChange={(e) => setNature(e.target.value)} placeholder="Receiving classification (free text)" className={inputClass} />
-            </div>
-
             <div className="flex items-center gap-2 pt-5">
               <input id="by-hand" type="checkbox" checked={byHand} onChange={(e) => setByHand(e.target.checked)} className="h-4 w-4" />
               <label className="font-medium text-foreground" htmlFor="by-hand">Delivered by hand</label>
@@ -510,11 +492,6 @@ export function InwardDialog({
             <div className="sm:col-span-2">
               <label className="block font-medium text-foreground mb-1" htmlFor="remarks-quality-notes">Remarks / Quality Notes</label>
               <input id="remarks-quality-notes" type="text" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Moisture, purity, condition" className={inputClass} />
-            </div>
-            <div className="sm:col-span-2">
-              <p className="font-medium text-foreground mb-1">Attachments</p>
-              <p className="text-muted-foreground mb-2">Paste link to scanned bill (optional) — no file is uploaded; only the link is saved with the voucher, and it becomes a clickable link on the slip once saved.</p>
-              <AttachmentFields url={attachmentUrl} note={attachmentNote} onUrlChange={setAttachmentUrl} onNoteChange={setAttachmentNote} idPrefix="inward" />
             </div>
           </div>
 
