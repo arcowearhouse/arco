@@ -89,6 +89,17 @@ async function checkIdempotency(supabase: Db, scope: string, clientToken?: strin
   return null;
 }
 
+async function storeIdempotency(
+  supabase: Db, scope: string, clientToken: string | undefined,
+  voucherType: string, voucherId: string, voucherNo: string, result: unknown,
+): Promise<void> {
+  if (!clientToken) return;
+  await supabase.from("idempotency_keys").upsert(
+    { client_token: clientToken, scope, voucher_type: voucherType, voucher_id: voucherId, voucher_no: voucherNo, result },
+    { onConflict: "client_token,scope" },
+  );
+}
+
 async function stockBalance(
   supabase: Db,
   godownId: string,
@@ -613,6 +624,7 @@ export async function createOpeningStock(input: {
   quantityKg: number;
   /** Opening date, YYYY-MM-DD. Past dates are allowed. */
   asOf: string;
+  clientToken?: string;
 }): Promise<ActionResult> {
   try {
     if (!input?.godownId || !input?.productId) {
@@ -636,6 +648,8 @@ export async function createOpeningStock(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "opening-stock:create", input.clientToken);
+    if (replay) return replay;
     const partyId = input.partyId?.trim() ? input.partyId.trim() : null;
     const godown = await supabase.from("godowns").select("id").eq("id", input.godownId).single();
     if (godown.error) return fail("Godown not found");
@@ -692,6 +706,7 @@ export async function createOpeningStock(input: {
       userId: gate.actor.userId,
       userEmail: gate.actor.email,
     });
+    await storeIdempotency(supabase, "opening-stock:create", input.clientToken, "opening_stock", data.id, data.id, data);
     revalidateInventory();
     return ok(data);
   } catch (e) {
@@ -944,6 +959,7 @@ export async function createTransfer(input: {
   reason: string;
   partyId?: string;
   notes?: string;
+  clientToken?: string;
 }): Promise<ActionResult> {
   try {
     if (!input?.fromGodownId || !input?.toGodownId || !input?.productId) {
@@ -957,6 +973,8 @@ export async function createTransfer(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "transfer:create", input.clientToken);
+    if (replay) return replay;
     const transferNo = await nextDocNumber(supabase, "transfer", "TRF");
     const { data, error } = await supabase
       .from("godown_transfers")
@@ -975,6 +993,7 @@ export async function createTransfer(input: {
       .select()
       .single();
     if (error) return fail(error.message);
+    await storeIdempotency(supabase, "transfer:create", input.clientToken, "transfer", data.id, data.transfer_no, data);
     revalidateInventory();
     return ok(data);
   } catch (e) {
@@ -1158,6 +1177,7 @@ export async function createAdjustment(input: {
   approver: string;
   partyId?: string;
   notes?: string;
+  clientToken?: string;
 }): Promise<ActionResult> {
   try {
     if (!input?.godownId || !input?.productId) return fail("godownId and productId are required");
@@ -1172,6 +1192,8 @@ export async function createAdjustment(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "adjustment:create", input.clientToken);
+    if (replay) return replay;
     const live = await physicalBalance(supabase, input.godownId, input.productId, input.partyId ?? null);
     if (roundWeight(input.quantityBeforeKg) !== live) {
       return fail(
@@ -1197,6 +1219,7 @@ export async function createAdjustment(input: {
       .select()
       .single();
     if (error) return fail(error.message);
+    await storeIdempotency(supabase, "adjustment:create", input.clientToken, "adjustment", data.id, data.adjustment_no, data);
     revalidateInventory();
     return ok(data);
   } catch (e) {
@@ -1343,6 +1366,267 @@ export async function reverseAdjustment(id: string, reason: string, clientToken?
     });
     revalidateInventory();
     return ok(reversed);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+// ---------------- Edit (draft in place; posted = reverse + corrected repost) ----------------
+/**
+ * Edit a transfer. A draft is rewritten in place (no stock moved yet).
+ * A posted transfer is edited the only ledger-safe way: the original
+ * is reversed (mirror legs, reason recorded) and a corrected transfer
+ * is created and posted, so every stock effect is reversed and
+ * re-posted — balances, ledger and ageing all follow. Feasibility is
+ * checked BEFORE reversing (destination still holds the original qty;
+ * source, after the reversal restores it, holds the corrected qty).
+ * If the corrected post still fails, the original is re-posted as a
+ * fresh transfer (rollback) and the error says so; the corrected
+ * draft, if created, is named so it can be posted or deleted.
+ * clientToken makes a double-click / retry replay instead of
+ * reversing twice.
+ */
+export async function editTransfer(
+  id: string,
+  input: {
+    fromGodownId: string; toGodownId: string; productId: string;
+    quantityKg: number; reason: string; partyId?: string; notes?: string;
+  },
+  clientToken?: string,
+): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    if (!input?.fromGodownId || !input?.toGodownId || !input?.productId) {
+      return fail("fromGodownId, toGodownId and productId are required");
+    }
+    if (input.fromGodownId === input.toGodownId) return fail("Transfer source and destination godowns must differ");
+    if (!input.quantityKg || input.quantityKg <= 0) return fail("Transfer quantity must be > 0");
+    if (!input.reason?.trim()) return fail("A transfer reason is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "transfer:edit", clientToken);
+    if (replay) return replay;
+    const { data: original, error } = await supabase.from("godown_transfers").select("*").eq("id", id).maybeSingle();
+    if (error) return fail(error.message);
+    if (!original) return fail("Transfer not found");
+    if (original.status === "draft") {
+      const { data, error: uError } = await supabase
+        .from("godown_transfers")
+        .update({
+          from_godown_id: input.fromGodownId, to_godown_id: input.toGodownId,
+          product_id: input.productId, quantity: roundWeight(input.quantityKg),
+          reason: input.reason.trim(), party_id: input.partyId ?? null, notes: input.notes ?? null,
+        })
+        .eq("id", id).eq("status", "draft").select().single();
+      if (uError) return fail(uError.message);
+      await logAudit(supabase, {
+        action: "update", entityType: "godown_transfers", entityId: id, voucherNo: original.transfer_no,
+        before: { status: "draft" }, after: { quantity: roundWeight(input.quantityKg) },
+        userId: gate.actor.userId, userEmail: gate.actor.email,
+      });
+      await storeIdempotency(supabase, "transfer:edit", clientToken, "transfer", id, original.transfer_no, data);
+      revalidateInventory();
+      return ok(data);
+    }
+    if (original.status !== "posted") {
+      return fail(`Only a draft or posted transfer can be edited (status: ${original.status})`);
+    }
+    // Pre-flight, before anything reverses.
+    const oldQty = roundWeight(original.quantity);
+    const destAvailable = await physicalBalance(supabase, original.to_godown_id, original.product_id, original.party_id ?? null);
+    if (destAvailable < oldQty) {
+      return fail(`Cannot edit transfer ${original.transfer_no}: destination godown holds only ${destAvailable} kg, reversing needs ${oldQty} kg. Nothing was changed.`);
+    }
+    const newParty = input.partyId ?? null;
+    let sourceAfter = await physicalBalance(supabase, input.fromGodownId, input.productId, newParty);
+    // Reversal restores oldQty to the original source pool and removes
+    // it from the original destination pool; credit/debit those pools
+    // when the corrected source is one of them.
+    if (input.fromGodownId === original.from_godown_id && input.productId === original.product_id && newParty === (original.party_id ?? null)) {
+      sourceAfter = roundWeight(sourceAfter + oldQty);
+    }
+    if (input.fromGodownId === original.to_godown_id && input.productId === original.product_id && newParty === (original.party_id ?? null)) {
+      sourceAfter = roundWeight(sourceAfter - oldQty);
+    }
+    if (sourceAfter < roundWeight(input.quantityKg)) {
+      return fail(`Cannot edit transfer ${original.transfer_no}: source godown would hold ${sourceAfter} kg after reversing the original, corrected transfer needs ${roundWeight(input.quantityKg)} kg. Nothing was changed.`);
+    }
+    const token = clientToken ?? `transfer-edit-${id}-${Date.now()}`;
+    const reversed = await reverseTransfer(id, `Edit of ${original.transfer_no}: corrected entry follows`, `${token}:reverse`);
+    if (!reversed.success) return fail(reversed.error ?? "Could not reverse the original transfer. Nothing was changed.");
+    const created = await createTransfer({ ...input, clientToken: `${token}:create` });
+    const rollback = async (why: string): Promise<ActionResult> => {
+      const clone = await createTransfer({
+        fromGodownId: original.from_godown_id, toGodownId: original.to_godown_id,
+        productId: original.product_id, quantityKg: oldQty,
+        reason: original.reason, partyId: original.party_id ?? undefined, notes: original.notes ?? undefined,
+        clientToken: `${token}:rollback-create`,
+      });
+      if (clone.success && (clone.data as { id?: string })?.id) {
+        const reposted = await postTransfer((clone.data as { id: string }).id, `${token}:rollback-post`);
+        if (reposted.success) {
+          return fail(`${why} The original transfer was restored as ${(reposted.data as { transfer_no?: string })?.transfer_no ?? "a new transfer"} — stock is back as it was.`);
+        }
+      }
+      return fail(`${why} The original ${original.transfer_no} is reversed and could not be restored automatically — re-enter it from the transfer list.`);
+    };
+    if (!created.success || !(created.data as { id?: string })?.id) {
+      return rollback(`Could not create the corrected transfer: ${created.error ?? "unknown error"}.`);
+    }
+    const newId = (created.data as { id: string }).id;
+    const posted = await postTransfer(newId, `${token}:post`);
+    if (!posted.success) {
+      const draftNo = (created.data as { transfer_no?: string }).transfer_no ?? newId;
+      const result = await rollback(`Could not post the corrected transfer ${draftNo}: ${posted.error ?? "unknown error"}.`);
+      return fail(`${result.error} The corrected draft ${draftNo} is kept in the list.`);
+    }
+    await logAudit(supabase, {
+      action: "update", entityType: "godown_transfers", entityId: id, voucherNo: original.transfer_no,
+      before: { status: "posted", quantity: oldQty },
+      after: { status: "reversed", corrected_transfer_id: newId, quantity: roundWeight(input.quantityKg) },
+      reason: `Edit of ${original.transfer_no}`,
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    await storeIdempotency(supabase, "transfer:edit", clientToken, "transfer", newId, (posted.data as { transfer_no?: string })?.transfer_no ?? "", posted.data);
+    revalidateInventory();
+    return ok(posted.data);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/**
+ * Edit a stock adjustment. Draft: rewritten in place, "before"
+ * re-verified against the live balance. Posted: original reversed,
+ * corrected adjustment created against the post-reversal balance and
+ * posted (or, when the corrected quantity equals that balance, the
+ * reversal alone is the correction). Same pre-flight + rollback
+ * contract as editTransfer.
+ */
+export async function editAdjustment(
+  id: string,
+  input: {
+    godownId: string; productId: string; quantityAfterKg: number;
+    reason: string; approver: string; partyId?: string; notes?: string;
+  },
+  clientToken?: string,
+): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    if (!input?.godownId || !input?.productId) return fail("godownId and productId are required");
+    if (!input.reason?.trim()) return fail("An adjustment reason is required");
+    if (!input.approver?.trim()) return fail("An approver is required for adjustments");
+    if (!Number.isFinite(input.quantityAfterKg) || input.quantityAfterKg < 0) {
+      return fail("Adjustment quantity after must be >= 0");
+    }
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "adjustment:edit", clientToken);
+    if (replay) return replay;
+    const { data: original, error } = await supabase.from("stock_adjustments").select("*").eq("id", id).maybeSingle();
+    if (error) return fail(error.message);
+    if (!original) return fail("Adjustment not found");
+    const newParty = input.partyId ?? null;
+    if (original.status === "draft") {
+      const live = await physicalBalance(supabase, input.godownId, input.productId, newParty);
+      if (roundWeight(input.quantityAfterKg) === live) {
+        return fail("Adjustment before and after quantities are identical — nothing to adjust");
+      }
+      const { data, error: uError } = await supabase
+        .from("stock_adjustments")
+        .update({
+          godown_id: input.godownId, product_id: input.productId, party_id: newParty,
+          quantity_before: live, quantity_after: roundWeight(input.quantityAfterKg),
+          delta_qty: roundWeight(input.quantityAfterKg - live),
+          reason: input.reason.trim(), approver: input.approver.trim(), notes: input.notes ?? null,
+        })
+        .eq("id", id).eq("status", "draft").select().single();
+      if (uError) return fail(uError.message);
+      await logAudit(supabase, {
+        action: "update", entityType: "stock_adjustments", entityId: id, voucherNo: original.adjustment_no,
+        before: { status: "draft" }, after: { quantity_after: roundWeight(input.quantityAfterKg) },
+        userId: gate.actor.userId, userEmail: gate.actor.email,
+      });
+      await storeIdempotency(supabase, "adjustment:edit", clientToken, "adjustment", id, original.adjustment_no, data);
+      revalidateInventory();
+      return ok(data);
+    }
+    if (original.status !== "posted") {
+      return fail(`Only a draft or posted adjustment can be edited (status: ${original.status})`);
+    }
+    const oldDelta = roundWeight(original.delta_qty);
+    const samePool = input.godownId === original.godown_id && input.productId === original.product_id
+      && newParty === (original.party_id ?? null);
+    if (oldDelta > 0) {
+      const liveOld = await physicalBalance(supabase, original.godown_id, original.product_id, original.party_id ?? null);
+      if (liveOld < oldDelta) {
+        return fail(`Cannot edit adjustment ${original.adjustment_no}: available stock is ${liveOld} kg, reversing removes ${oldDelta} kg. Nothing was changed.`);
+      }
+    }
+    // Balance the corrected adjustment will be recorded against,
+    // i.e. after the original is reversed.
+    const beforeAfterReversal = samePool
+      ? roundWeight((await physicalBalance(supabase, input.godownId, input.productId, newParty)) - oldDelta)
+      : await physicalBalance(supabase, input.godownId, input.productId, newParty);
+    if (beforeAfterReversal < 0) {
+      return fail(`Cannot edit adjustment ${original.adjustment_no}: reversing it would drive the pool negative. Nothing was changed.`);
+    }
+    const token = clientToken ?? `adjustment-edit-${id}-${Date.now()}`;
+    const reversed = await reverseAdjustment(id, `Edit of ${original.adjustment_no}: corrected entry follows`, `${token}:reverse`);
+    if (!reversed.success) return fail(reversed.error ?? "Could not reverse the original adjustment. Nothing was changed.");
+    if (roundWeight(input.quantityAfterKg) === beforeAfterReversal) {
+      // Corrected quantity is exactly the post-reversal balance:
+      // the reversal itself is the whole correction.
+      await storeIdempotency(supabase, "adjustment:edit", clientToken, "adjustment", id, original.adjustment_no, reversed.data);
+      revalidateInventory();
+      return ok(reversed.data);
+    }
+    const rollback = async (why: string): Promise<ActionResult> => {
+      const liveNow = await physicalBalance(supabase, original.godown_id, original.product_id, original.party_id ?? null);
+      const clone = await createAdjustment({
+        godownId: original.godown_id, productId: original.product_id,
+        quantityBeforeKg: liveNow, quantityAfterKg: roundWeight(liveNow + oldDelta),
+        reason: original.reason, approver: original.approver,
+        partyId: original.party_id ?? undefined, notes: original.notes ?? undefined,
+        clientToken: `${token}:rollback-create`,
+      });
+      if (clone.success && (clone.data as { id?: string })?.id) {
+        const reposted = await postAdjustment((clone.data as { id: string }).id, `${token}:rollback-post`);
+        if (reposted.success) {
+          return fail(`${why} The original adjustment was restored as ${(reposted.data as { adjustment_no?: string })?.adjustment_no ?? "a new adjustment"} — stock is back as it was.`);
+        }
+      }
+      return fail(`${why} The original ${original.adjustment_no} is reversed and could not be restored automatically — re-enter it from the adjustment list.`);
+    };
+    const created = await createAdjustment({
+      godownId: input.godownId, productId: input.productId,
+      quantityBeforeKg: beforeAfterReversal, quantityAfterKg: input.quantityAfterKg,
+      reason: input.reason, approver: input.approver,
+      partyId: input.partyId, notes: input.notes,
+      clientToken: `${token}:create`,
+    });
+    if (!created.success || !(created.data as { id?: string })?.id) {
+      return rollback(`Could not create the corrected adjustment: ${created.error ?? "unknown error"}.`);
+    }
+    const newId = (created.data as { id: string }).id;
+    const posted = await postAdjustment(newId, `${token}:post`);
+    if (!posted.success) {
+      const draftNo = (created.data as { adjustment_no?: string }).adjustment_no ?? newId;
+      const result = await rollback(`Could not post the corrected adjustment ${draftNo}: ${posted.error ?? "unknown error"}.`);
+      return fail(`${result.error} The corrected draft ${draftNo} is kept in the list.`);
+    }
+    await logAudit(supabase, {
+      action: "update", entityType: "stock_adjustments", entityId: id, voucherNo: original.adjustment_no,
+      before: { status: "posted", delta_qty: oldDelta },
+      after: { status: "reversed", corrected_adjustment_id: newId, quantity_after: roundWeight(input.quantityAfterKg) },
+      reason: `Edit of ${original.adjustment_no}`,
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    await storeIdempotency(supabase, "adjustment:edit", clientToken, "adjustment", newId, (posted.data as { adjustment_no?: string })?.adjustment_no ?? "", posted.data);
+    revalidateInventory();
+    return ok(posted.data);
   } catch (e) {
     return fail(errMessage(e));
   }

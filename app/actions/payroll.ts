@@ -36,6 +36,7 @@ import {
 } from "./auth";
 import {
   errMsg,
+  OWNER_ONLY,
   PAYROLL_WRITE,
   PAYROLL_PAY,
   PAYROLL_READ,
@@ -49,6 +50,8 @@ import {
   pieceRatePay,
   computePayroll,
   cashRunningBalance,
+  payrollPeriodStatus,
+  payrollNetAfterEdit,
 } from "@/lib/calc";
 import { listEmployees } from "./masters";
 import { listCashAccounts } from "./finance";
@@ -85,6 +88,142 @@ async function requireRead(db: Db): Promise<{ actor: Actor } | { error: string }
   if (!gate.ok) return { error: gate.error };
   return { actor: gate.actor };
 }
+
+// ------------------------------------------------------------ shared helpers
+
+type CashKind = "cash" | "bank" | "online";
+
+/** Missing table/column = that migration is not live yet; probe-and-skip
+ * is safe only for the optional Group C columns/tables guarded below. */
+function isMissingRelation(e: { code?: string; message?: string } | null | undefined): boolean {
+  if (!e) return false;
+  if (["42P01", "42703", "PGRST204", "PGRST205"].includes(e.code ?? "")) return true;
+  return /does not exist|could not find/i.test(e.message ?? "");
+}
+
+const DELETE_BLOCKED =
+  "the database refused the delete (missing delete permission — run " +
+  "supabase/migration-payroll-people-cogs-delete.sql once in Supabase). Nothing was deleted.";
+
+/** Hard delete verified by returned rows: under RLS a denied DELETE
+ * returns zero rows with no error, never report that as success. */
+async function deleteVerified(
+  db: Db, table: string, id: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const { data, error } = await db.from(table).delete().eq("id", id).select("id");
+  if (error) return { ok: false, error: error.message };
+  if (!data || data.length !== 1) return { ok: false, error: DELETE_BLOCKED };
+  return { ok: true };
+}
+
+/**
+ * One cash_ledger leg with a running balance scoped to its account
+ * (same shape payPayroll writes). The (voucher_type, voucher_id,
+ * line_no) unique index makes a retry after a partial failure replay
+ * instead of double-posting: callers pick a deterministic voucher_type
+ * per logical leg ('advance', 'advance_reversal', …).
+ */
+async function cashLeg(
+  db: Db,
+  input: {
+    date: string; voucherType: string; voucherId: string; voucherNo: string;
+    account: CashKind; cashAccountId?: string | null;
+    debit: number; credit: number; description: string;
+    settlementKind?: string; lineNo?: number; userId: string;
+  },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  let prevBal = 0;
+  const lastQ = input.cashAccountId
+    ? db.from("cash_ledger").select("running_balance").eq("cash_account_id", input.cashAccountId)
+    : db.from("cash_ledger").select("running_balance").eq("account", input.account);
+  const { data: last } = await lastQ.order("created_at", { ascending: false }).limit(1).maybeSingle();
+  prevBal = last ? Number(last.running_balance) || 0 : 0;
+  const row: Record<string, unknown> = {
+    date: input.date, voucher_type: input.voucherType, voucher_id: input.voucherId,
+    voucher_no: input.voucherNo, account: input.account,
+    cash_account_id: input.cashAccountId ?? null,
+    debit: roundMoney(input.debit), credit: roundMoney(input.credit),
+    running_balance: cashRunningBalance(prevBal, roundMoney(input.debit), roundMoney(input.credit)),
+    description: input.description, settlement_kind: input.settlementKind ?? null,
+    created_by: input.userId,
+  };
+  if (input.lineNo !== undefined) row.line_no = input.lineNo;
+  let { error } = await db.from("cash_ledger").insert(row);
+  if (error && isMissingRelation(error) && "line_no" in row) {
+    delete row.line_no;
+    ({ error } = await db.from("cash_ledger").insert(row));
+  }
+  if (error && isUniqueViolation(error)) return { ok: true }; // already posted
+  if (error) return { ok: false, error: `cash_ledger insert failed: ${error.message}` };
+  return { ok: true };
+}
+
+/** Original cash leg of an advance/payment, if one was posted. */
+async function findCashLeg(db: Db, voucherType: string, voucherId: string) {
+  const { data } = await db.from("cash_ledger").select("*")
+    .eq("voucher_type", voucherType).eq("voucher_id", voucherId)
+    .order("created_at", { ascending: true }).limit(1).maybeSingle();
+  return data ?? null;
+}
+
+/** Payroll payment created by a vendor-payment allocation: its cash
+ * and allocation live in finance, so it is reversed there, not here. */
+const isVendorAllocated = (pay: Record<string, unknown>) =>
+  typeof pay.notes === "string" && pay.notes.startsWith("Via vendor payment ");
+
+const isDaybookWage = (adv: Record<string, unknown>) =>
+  typeof adv.notes === "string" && adv.notes.includes("[daybook-expense:");
+
+/**
+ * Give a period's advance recovery back to the employee's advances.
+ * Exact when payroll_advance_recoveries rows exist (written by
+ * runPayroll once the Group C migration is live); for older periods
+ * the total is restored newest-advance-first, which keeps the
+ * employee's open balance exact even if per-advance status differs.
+ * Daybook-wage rows are never touched. Caller zeroes
+ * advance_recovery on the period so a later delete cannot re-restore.
+ */
+async function restoreAdvanceRecovery(
+  db: Db, period: Record<string, any>,
+): Promise<{ restored: number }> {
+  const total = roundMoney(Number(period.advance_recovery) || 0);
+  if (total <= 0) return { restored: 0 };
+  let remaining = total;
+  const { data: detail, error: detailError } = await db
+    .from("payroll_advance_recoveries").select("*").eq("payroll_id", period.id);
+  if (!detailError && detail && detail.length > 0) {
+    for (const row of detail as any[]) {
+      const { data: adv } = await db.from("employee_advances").select("*")
+        .eq("id", row.advance_id).maybeSingle();
+      if (!adv || adv.status === "reversed") continue;
+      const recovered = Math.max(0, roundMoney(Number(adv.recovered_amount) - Number(row.amount)));
+      await db.from("employee_advances").update({
+        recovered_amount: recovered,
+        status: recovered >= Number(adv.amount) ? "recovered" : "open",
+      }).eq("id", adv.id);
+      remaining = roundMoney(remaining - Number(row.amount));
+    }
+    await db.from("payroll_advance_recoveries").delete().eq("payroll_id", period.id);
+    return { restored: roundMoney(total - Math.max(0, remaining)) };
+  }
+  const { data: advances } = await db.from("employee_advances").select("*")
+    .eq("employee_id", period.employee_id).gt("recovered_amount", 0)
+    .order("date", { ascending: false });
+  for (const adv of (advances ?? []) as any[]) {
+    if (remaining <= 0) break;
+    if (adv.status === "reversed" || isDaybookWage(adv)) continue;
+    const take = Math.min(roundMoney(Number(adv.recovered_amount)), remaining);
+    const recovered = roundMoney(Number(adv.recovered_amount) - take);
+    await db.from("employee_advances").update({
+      recovered_amount: recovered,
+      status: recovered >= Number(adv.amount) ? "recovered" : "open",
+    }).eq("id", adv.id);
+    remaining = roundMoney(remaining - take);
+  }
+  return { restored: roundMoney(total - Math.max(0, remaining)) };
+}
+
+const periodStatus = payrollPeriodStatus;
 
 export interface PayrollRules {
   weeklyOffDays: number[]; // 0 = Sunday … 6 = Saturday, client-configured
@@ -251,6 +390,33 @@ export async function correctAttendance(input: {
     reason: input.reason, userId: gate.actor.userId, userEmail: gate.actor.email,
   });
   return { success: true, data };
+}
+
+/** Delete one attendance mark (per-row Delete). Locked months stay
+ * locked: reverse/adjust the payroll instead. Verified delete. */
+export async function deleteAttendance(input: {
+  employeeId: string;
+  date: string;
+  reason?: string;
+}): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const locked = await lockedPeriodStatus(db, input.employeeId, input.date);
+  if (locked) return fail(`Payroll for this month is ${locked} and locked: attendance can no longer be deleted here. Reverse the payroll first.`);
+  const { data: before } = await db.from("attendance").select("*")
+    .eq("employee_id", input.employeeId).eq("date", input.date).maybeSingle();
+  if (!before) return fail("No attendance row exists for this employee and date.");
+  const del = await deleteVerified(db, "attendance", before.id);
+  if (!del.ok) return fail(del.error);
+  await logAudit(db, {
+    action: "delete", entityType: "attendance", entityId: before.id,
+    before: { employee_id: input.employeeId, date: input.date, status: before.status, overtime_hours: before.overtime_hours },
+    after: { deleted: true }, reason: input.reason?.trim() || null,
+    userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  return { success: true, data: { id: before.id, deleted: true } };
 }
 
 export async function listAttendance(filters: {
@@ -485,6 +651,12 @@ export async function runPayroll(input: {
           recovered_amount: recovered,
           status: recovered >= Number(adv.amount) ? "recovered" : "open",
         }).eq("id", adv.id);
+        // Exact per-advance detail so a later reversal restores these
+        // rows, not a guess. Best-effort until the Group C migration
+        // creates the table; restore falls back to the total then.
+        await db.from("payroll_advance_recoveries").insert({
+          payroll_id: data.id, advance_id: adv.id, amount: take,
+        });
       }
     }
     await logAudit(db, {
@@ -570,8 +742,8 @@ export async function adjustPayroll(
   if (!Number.isFinite(delta)) return fail("delta must be a finite number.");
   const { data: period } = await db.from("payroll_periods").select("*").eq("id", id).single();
   if (!period) return fail("Payroll period not found.");
-  if (!["approved", "partially_paid"].includes(period.status)) {
-    return fail(`Only an approved, unpaid payroll can be adjusted (status: ${period.status}).`);
+  if (!["approved", "partially_paid", "paid"].includes(period.status)) {
+    return fail(`Only an approved payroll can be adjusted (status: ${period.status}).`);
   }
   const net = roundMoney(Number(period.net_payable) + delta);
   if (net < Number(period.paid_amount)) {
@@ -583,6 +755,9 @@ export async function adjustPayroll(
       adjustment_amount: roundMoney(Number(period.adjustment_amount) + delta),
       net_payable: net,
       balance_amount: roundMoney(net - Number(period.paid_amount)),
+      // A positive adjustment on a paid period re-opens its balance
+      // instead of leaving it stuck at "paid" with money still owed.
+      status: periodStatus(net, Number(period.paid_amount), period.status),
     })
     .eq("id", id)
     .select()
@@ -714,6 +889,47 @@ export async function payPayroll(input: {
   }
 }
 
+/**
+ * Mirror back the NET cash still out for one payment (original leg +
+ * any edit mirrors), per account, under a unique-keyed voucher type
+ * so a retry never double-mirrors.
+ */
+async function mirrorPaymentCash(
+  db: Db, pay: any, period: any, voucherType: string, description: string, userId: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const { data: legs } = await db.from("cash_ledger").select("*")
+    .eq("voucher_id", pay.id).in("voucher_type", ["payroll", "payroll_edit"]);
+  const byAccount = new Map<string, { account: CashKind; cashAccountId: string | null; net: number }>();
+  for (const l of (legs ?? []) as any[]) {
+    const key = `${l.account}|${l.cash_account_id ?? ""}`;
+    const entry = byAccount.get(key) ?? {
+      account: (l.account ?? "cash") as CashKind, cashAccountId: l.cash_account_id ?? null, net: 0,
+    };
+    entry.net = roundMoney(entry.net + (Number(l.credit) || 0) - (Number(l.debit) || 0));
+    byAccount.set(key, entry);
+  }
+  let lineNo = 0;
+  for (const entry of byAccount.values()) {
+    if (entry.net === 0) continue;
+    const mirror = await cashLeg(db, {
+      date: new Date().toISOString(), voucherType, voucherId: pay.id,
+      voucherNo: `PAYROLL-${period.year}-${String(period.month).padStart(2, "0")}-R`,
+      account: entry.account, cashAccountId: entry.cashAccountId,
+      debit: entry.net > 0 ? entry.net : 0, credit: entry.net < 0 ? -entry.net : 0,
+      description, settlementKind: "payroll", lineNo: lineNo++, userId,
+    });
+    if (!mirror.ok) return mirror;
+  }
+  return { ok: true };
+}
+
+/**
+ * Reverse a payroll period, unwinding everything it posted: each
+ * payment's cash leg is mirrored back (unique-keyed, so a retry never
+ * double-mirrors) and its row deleted, and the advance recovery is
+ * restored to the employee's advances. A paid period is therefore no
+ * longer stuck — reversal is the audited way out, with a reason.
+ */
 export async function reversePayroll(id: string, reason: string): Promise<ActionResult> {
   const { db, error } = await getDb();
   if (!db) return fail(error);
@@ -723,12 +939,27 @@ export async function reversePayroll(id: string, reason: string): Promise<Action
   const { data: period } = await db.from("payroll_periods").select("*").eq("id", id).single();
   if (!period) return fail("Payroll period not found.");
   if (period.status === "reversed") return { success: true, data: period };
-  if (Number(period.paid_amount) > 0) {
-    return fail("Payroll has payments recorded; those payments must be reversed through their payment vouchers first.");
+  const { data: payments } = await db.from("payroll_payments").select("*").eq("payroll_id", id);
+  const vendorPaid = (payments ?? []).find((pay: any) => isVendorAllocated(pay));
+  if (vendorPaid) {
+    return fail(`This payroll was paid through a vendor payment (${vendorPaid.notes}). Reverse that vendor payment in the Daybook first, then reverse this payroll. Nothing was changed.`);
   }
+  for (const pay of (payments ?? []) as any[]) {
+    const mirror = await mirrorPaymentCash(
+      db, pay, period, "payroll_reversal",
+      `Payroll payment reversal: ${reason}`, gate.actor.userId,
+    );
+    if (!mirror.ok) return fail(mirror.error);
+    const del = await deleteVerified(db, "payroll_payments", pay.id);
+    if (!del.ok) return fail(`Could not remove a payment of this payroll: ${del.error} Cash already mirrored is unique-keyed, so retrying after fixing the cause will not double-post it.`);
+  }
+  const { restored } = await restoreAdvanceRecovery(db, period);
   const { data: updated, error: uError } = await db
     .from("payroll_periods")
-    .update({ status: "reversed", reversal_reason: reason, balance_amount: 0, updated_by: gate.actor.userId })
+    .update({
+      status: "reversed", reversal_reason: reason, balance_amount: 0,
+      paid_amount: 0, advance_recovery: 0, updated_by: gate.actor.userId,
+    })
     .eq("id", id)
     .select()
     .single();
@@ -739,10 +970,255 @@ export async function reversePayroll(id: string, reason: string): Promise<Action
   }
   await logAudit(db, {
     action: "reverse", entityType: "payroll_periods", entityId: id,
-    before: { status: period.status }, after: { status: "reversed" },
+    before: { status: period.status, paid_amount: period.paid_amount, advance_recovery: period.advance_recovery },
+    after: { status: "reversed", payments_reversed: (payments ?? []).length, advance_restored: restored },
     reason, userId: gate.actor.userId, userEmail: gate.actor.email,
   });
   return { success: true, data: updated };
+}
+
+/**
+ * Per-row Edit of a payroll period (draft or finalized): bonus,
+ * deductions, previous balance and notes. Base/overtime/advance
+ * recovery are run snapshots and stay; net/balance/status recompute,
+ * so raising net on a paid period re-opens it. Net may never drop
+ * below what is already paid — delete/edit a payment first.
+ */
+export async function updatePayrollPeriod(input: {
+  id: string;
+  bonus?: number;
+  deductions?: number;
+  previousBalance?: number;
+  notes?: string | null;
+  reason?: string;
+}): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: period } = await db.from("payroll_periods").select("*").eq("id", input.id).maybeSingle();
+  if (!period) return fail("Payroll period not found.");
+  if (period.status === "reversed") return fail("A reversed payroll cannot be edited. Run a new payroll for this period.");
+  const bonus = input.bonus !== undefined ? roundMoney(input.bonus) : Number(period.bonus);
+  const deductions = input.deductions !== undefined ? roundMoney(input.deductions) : Number(period.deductions);
+  const previousBalance = input.previousBalance !== undefined
+    ? roundMoney(input.previousBalance) : Number(period.previous_balance);
+  if (!Number.isFinite(bonus) || bonus < 0) return fail("Bonus must be >= 0.");
+  if (!Number.isFinite(deductions) || deductions < 0) return fail("Deductions must be >= 0.");
+  if (!Number.isFinite(previousBalance)) return fail("Previous balance must be a number.");
+  const { grossPay: gross, netPayable: net } = payrollNetAfterEdit({
+    basePay: Number(period.base_pay), overtimePay: Number(period.overtime_pay),
+    bonus, advanceRecovery: Number(period.advance_recovery), deductions,
+    previousBalance, adjustmentAmount: Number(period.adjustment_amount || 0),
+  });
+  const paid = Number(period.paid_amount);
+  if (net < paid) return fail(`Edited net payable (${net}) is below amounts already paid (${paid}). Edit or delete a payment first.`);
+  const { data: updated, error: uError } = await db.from("payroll_periods").update({
+    bonus, deductions, previous_balance: previousBalance, gross_pay: gross,
+    net_payable: net, balance_amount: roundMoney(net - paid),
+    status: periodStatus(net, paid, period.status),
+    notes: input.notes !== undefined ? input.notes : period.notes,
+    updated_by: gate.actor.userId,
+  }).eq("id", input.id).select().single();
+  if (uError) return fail(uError.message);
+  await logAudit(db, {
+    action: "update", entityType: "payroll_periods", entityId: input.id,
+    before: { bonus: period.bonus, deductions: period.deductions, previous_balance: period.previous_balance, net_payable: period.net_payable, status: period.status },
+    after: { bonus, deductions, previous_balance: previousBalance, net_payable: net, status: updated.status },
+    reason: input.reason?.trim() || null, userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  return { success: true, data: updated };
+}
+
+/**
+ * Per-row Delete of a payroll period (draft or finalized). Payments
+ * block it (delete/reverse them first, or reverse the whole period);
+ * the advance recovery is restored before the row goes, verified.
+ */
+export async function deletePayrollPeriod(id: string, reason?: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: period } = await db.from("payroll_periods").select("*").eq("id", id).maybeSingle();
+  if (!period) return fail("Payroll period not found.");
+  const { count } = await db.from("payroll_payments")
+    .select("id", { count: "exact", head: true }).eq("payroll_id", id);
+  if ((count ?? 0) > 0) {
+    return fail(`This payroll has ${count} payment(s). Delete those payments first, or reverse the payroll (which unwinds payments and advances). Nothing was deleted.`);
+  }
+  const { restored } = await restoreAdvanceRecovery(db, period);
+  const del = await deleteVerified(db, "payroll_periods", id);
+  if (!del.ok) return fail(del.error);
+  await logAudit(db, {
+    action: "delete", entityType: "payroll_periods", entityId: id,
+    before: { employee_id: period.employee_id, month: period.month, year: period.year, status: period.status, net_payable: period.net_payable },
+    after: { deleted: true, advance_restored: restored },
+    reason: reason?.trim() || null, userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  return { success: true, data: { id, deleted: true, advanceRestored: restored } };
+}
+
+/**
+ * Per-row Edit of one payroll payment: amount/date/method/reference/
+ * account. The cash leg is corrected by a delta mirror (or moved
+ * between accounts), and the period's paid/balance/status recompute —
+ * a paid period un-sticks when its payment shrinks. clientToken makes
+ * the cash correction replay-safe.
+ */
+export async function updatePayrollPayment(input: {
+  id: string;
+  amount?: number;
+  date?: string;
+  paymentMethod?: string;
+  cashAccountId?: string | null;
+  account?: CashKind;
+  referenceNo?: string | null;
+  notes?: string | null;
+  clientToken?: string;
+}): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requirePay(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: pay } = await db.from("payroll_payments").select("*").eq("id", input.id).maybeSingle();
+  if (!pay) return fail("Payroll payment not found.");
+  if (isVendorAllocated(pay)) return fail(`This payment came from a vendor payment (${pay.notes}). Edit/reverse it in the Daybook so the allocation stays in step.`);
+  const { data: period } = await db.from("payroll_periods").select("*").eq("id", pay.payroll_id).maybeSingle();
+  if (!period) return fail("Payroll period not found.");
+  if (period.status === "reversed") return fail("This payroll is reversed; its payments can no longer be edited.");
+  const amount = input.amount !== undefined ? roundMoney(input.amount) : Number(pay.amount);
+  if (!Number.isFinite(amount) || amount <= 0) return fail("Payment amount must be > 0.");
+  const delta = roundMoney(amount - Number(pay.amount));
+  const paidAfter = roundMoney(Number(period.paid_amount) + delta);
+  if (paidAfter > Number(period.net_payable)) {
+    return fail(`Edited payments (${paidAfter}) would exceed net payable (${period.net_payable}).`);
+  }
+  const account = input.account ?? (pay.account as CashKind | null) ?? undefined;
+  const cashAccountId = input.cashAccountId !== undefined ? input.cashAccountId : pay.cash_account_id;
+  const leg = await findCashLeg(db, "payroll", pay.id);
+  const tokenTag = input.clientToken ? ` [edit:${input.clientToken}]` : "";
+  if (leg) {
+    const moved = (leg.cash_account_id ?? null) !== (cashAccountId ?? null)
+      || (leg.account ?? "cash") !== (account ?? leg.account ?? "cash");
+    if (moved) {
+      const back = await cashLeg(db, {
+        date: new Date().toISOString(), voucherType: "payroll_edit", voucherId: pay.id,
+        voucherNo: `PAYROLL-${period.year}-${String(period.month).padStart(2, "0")}-E`,
+        account: (leg.account ?? "cash") as CashKind, cashAccountId: leg.cash_account_id ?? null,
+        debit: Number(leg.credit) || Number(pay.amount), credit: 0,
+        description: `Payroll payment moved to another account${tokenTag}`,
+        settlementKind: "payroll", lineNo: 0, userId: gate.actor.userId,
+      });
+      if (!back.ok) return fail(back.error);
+      const out = await cashLeg(db, {
+        date: input.date ?? pay.date, voucherType: "payroll_edit", voucherId: pay.id,
+        voucherNo: `PAYROLL-${period.year}-${String(period.month).padStart(2, "0")}-E`,
+        account: account ?? (leg.account as CashKind) ?? "cash", cashAccountId,
+        debit: 0, credit: amount,
+        description: `Payroll payment (edited account/amount)${tokenTag}`,
+        settlementKind: "payroll", lineNo: 1, userId: gate.actor.userId,
+      });
+      if (!out.ok) return fail(out.error);
+    } else if (delta !== 0) {
+      const fix = await cashLeg(db, {
+        date: new Date().toISOString(), voucherType: "payroll_edit", voucherId: pay.id,
+        voucherNo: `PAYROLL-${period.year}-${String(period.month).padStart(2, "0")}-E`,
+        account: (leg.account ?? "cash") as CashKind, cashAccountId: leg.cash_account_id ?? null,
+        debit: delta < 0 ? -delta : 0, credit: delta > 0 ? delta : 0,
+        description: `Payroll payment amount edited ${pay.amount} -> ${amount}${tokenTag}`,
+        settlementKind: "payroll",
+        lineNo: await nextEditLineNo(db, "payroll_edit", pay.id, tokenTag),
+        userId: gate.actor.userId,
+      });
+      if (!fix.ok) return fail(fix.error);
+    }
+  } else if (cashAccountId || account) {
+    // Legacy payment with no cash leg: editing it onto an account
+    // posts the leg now, so cash finally reflects the payment.
+    const out = await cashLeg(db, {
+      date: input.date ?? pay.date, voucherType: "payroll", voucherId: pay.id,
+      voucherNo: `PAYROLL-${period.year}-${String(period.month).padStart(2, "0")}`,
+      account: account ?? "cash", cashAccountId, debit: 0, credit: amount,
+      description: `Salary payment — employee ${period.employee_id}`,
+      settlementKind: "payroll", userId: gate.actor.userId,
+    });
+    if (!out.ok) return fail(out.error);
+  }
+  const { data: updated, error: uError } = await db.from("payroll_payments").update({
+    amount, date: input.date ?? pay.date,
+    payment_method: input.paymentMethod ?? pay.payment_method,
+    cash_account_id: cashAccountId ?? null, account: account ?? null,
+    reference_no: input.referenceNo !== undefined ? input.referenceNo : pay.reference_no,
+    notes: input.notes !== undefined ? input.notes : pay.notes,
+  }).eq("id", input.id).select().single();
+  if (uError) return fail(uError.message);
+  const balance = roundMoney(Number(period.net_payable) - paidAfter);
+  const { data: periodAfter, error: pError } = await db.from("payroll_periods").update({
+    paid_amount: paidAfter, balance_amount: balance,
+    status: periodStatus(Number(period.net_payable), paidAfter, period.status),
+  }).eq("id", period.id).select().single();
+  if (pError) return fail(pError.message);
+  await logAudit(db, {
+    action: "update", entityType: "payroll_payments", entityId: input.id,
+    before: { amount: pay.amount, account: pay.account, cash_account_id: pay.cash_account_id },
+    after: { amount, account: account ?? null, cash_account_id: cashAccountId ?? null, period_paid: paidAfter, period_status: periodAfter.status },
+    userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  return { success: true, data: { payment: updated, period: periodAfter } };
+}
+
+/** Next free line_no for edit mirrors; a retry carrying the same edit
+ * token reuses its line, so the unique index replays it. */
+async function nextEditLineNo(db: Db, voucherType: string, voucherId: string, tokenTag: string): Promise<number> {
+  const { data } = await db.from("cash_ledger").select("line_no, description")
+    .eq("voucher_type", voucherType).eq("voucher_id", voucherId);
+  const rows = (data ?? []) as any[];
+  if (tokenTag) {
+    const mine = rows.find((r) => typeof r.description === "string" && r.description.includes(tokenTag));
+    if (mine) return Number(mine.line_no) || 0;
+  }
+  return rows.reduce((m, r) => Math.max(m, (Number(r.line_no) || 0) + 1), 0);
+}
+
+/**
+ * Per-row Delete of one payroll payment: cash mirrored back, row
+ * deleted (verified), period paid/balance/status recomputed — a paid
+ * period re-opens instead of staying stuck.
+ */
+export async function deletePayrollPayment(id: string, reason?: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requirePay(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: pay } = await db.from("payroll_payments").select("*").eq("id", id).maybeSingle();
+  if (!pay) return fail("Payroll payment not found.");
+  if (isVendorAllocated(pay)) return fail(`This payment came from a vendor payment (${pay.notes}). Reverse it in the Daybook so the allocation stays in step.`);
+  const { data: period } = await db.from("payroll_periods").select("*").eq("id", pay.payroll_id).maybeSingle();
+  if (!period) return fail("Payroll period not found.");
+  if (period.status === "reversed") return fail("This payroll is reversed; its payments can no longer be deleted here.");
+  const mirror = await mirrorPaymentCash(
+    db, pay, period, "payroll_payment_reversal",
+    `Payroll payment deleted${reason?.trim() ? `: ${reason.trim()}` : ""}`,
+    gate.actor.userId,
+  );
+  if (!mirror.ok) return fail(mirror.error);
+  const del = await deleteVerified(db, "payroll_payments", id);
+  if (!del.ok) return fail(`${del.error} Cash already mirrored is unique-keyed, so retrying will not double-post it.`);
+  const paidAfter = Math.max(0, roundMoney(Number(period.paid_amount) - Number(pay.amount)));
+  const balance = roundMoney(Number(period.net_payable) - paidAfter);
+  const { data: periodAfter, error: pError } = await db.from("payroll_periods").update({
+    paid_amount: paidAfter, balance_amount: balance,
+    status: periodStatus(Number(period.net_payable), paidAfter, period.status),
+  }).eq("id", period.id).select().single();
+  if (pError) return fail(pError.message);
+  await logAudit(db, {
+    action: "delete", entityType: "payroll_payments", entityId: id,
+    before: { payroll_id: pay.payroll_id, amount: pay.amount, account: pay.account },
+    after: { deleted: true, period_paid: paidAfter, period_status: periodAfter.status },
+    reason: reason?.trim() || null, userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  return { success: true, data: { id, deleted: true, period: periodAfter } };
 }
 
 // ---------------------------------------------------------------- reports & advances
@@ -894,11 +1370,22 @@ export async function listPayrollPayments(payrollId: string): Promise<ActionResu
   return { success: true, data };
 }
 
+/**
+ * Record an advance: token-guarded (a double-click replays the first
+ * row) and cash-posted — money given before payday leaves cash/bank
+ * now, recovery later only reduces the salary payment. Defaults to
+ * the cash kind when no account is chosen. Token/account columns are
+ * probed: before the Group C migration the row still saves and the
+ * cash leg (keyed by advance id) still posts.
+ */
 export async function recordAdvance(input: {
   employeeId: string;
   date?: string;
   amount: number;
   notes?: string;
+  cashAccountId?: string | null;
+  account?: CashKind;
+  clientToken?: string;
 }): Promise<ActionResult> {
   const { db, error } = await getDb();
   if (!db) return fail(error);
@@ -906,21 +1393,259 @@ export async function recordAdvance(input: {
   if ("error" in gate) return fail(gate.error);
   const amount = Number(input.amount);
   if (!Number.isFinite(amount) || amount <= 0) return fail("Advance amount must be > 0.");
-  const { data, error: iError } = await db
-    .from("employee_advances")
-    .insert({
-      employee_id: input.employeeId, date: input.date ?? new Date().toISOString().slice(0, 10),
-      amount: roundMoney(amount), notes: input.notes ?? null, created_by: gate.actor.userId,
-    })
-    .select()
-    .single();
-  if (iError) return fail(iError.message);
+  if (input.clientToken) {
+    const { data: existing, error: tokenError } = await db.from("employee_advances")
+      .select("*").eq("client_token", input.clientToken).maybeSingle();
+    if (!tokenError && existing) return { success: true, data: existing };
+  }
+  const date = input.date ?? new Date().toISOString().slice(0, 10);
+  const account: CashKind = input.account ?? "cash";
+  const baseRow = {
+    employee_id: input.employeeId, date,
+    amount: roundMoney(amount), notes: input.notes ?? null,
+    created_by: gate.actor.userId,
+  };
+  let { data, error: iError } = await db.from("employee_advances").insert({
+    ...baseRow, client_token: input.clientToken ?? null,
+    account, cash_account_id: input.cashAccountId ?? null,
+  }).select().single();
+  if (iError && isMissingRelation(iError)) {
+    ({ data, error: iError } = await db.from("employee_advances")
+      .insert(baseRow).select().single());
+  }
+  if (iError) {
+    if (isUniqueViolation(iError) && input.clientToken) {
+      const { data: existing } = await db.from("employee_advances")
+        .select("*").eq("client_token", input.clientToken).maybeSingle();
+      if (existing) return { success: true, data: existing };
+    }
+    return fail(iError.message);
+  }
+  const leg = await cashLeg(db, {
+    date, voucherType: "advance", voucherId: data.id,
+    voucherNo: `ADV-${String(data.id).slice(0, 8).toUpperCase()}`,
+    account, cashAccountId: input.cashAccountId ?? null,
+    debit: 0, credit: roundMoney(amount),
+    description: `Employee advance — employee ${input.employeeId}`,
+    settlementKind: "payroll", userId: gate.actor.userId,
+  });
+  if (!leg.ok) {
+    return fail(`Advance saved but its cash entry failed: ${leg.error} Edit the advance onto an account to post the cash leg, or delete it and re-enter.`);
+  }
   await logAudit(db, {
     action: "create", entityType: "employee_advances", entityId: data.id,
-    after: { employee_id: input.employeeId, amount: roundMoney(amount) },
+    after: { employee_id: input.employeeId, amount: roundMoney(amount), account },
     userId: gate.actor.userId, userEmail: gate.actor.email,
   });
   return { success: true, data };
+}
+
+/**
+ * Per-row Edit of an advance. Amount may not drop below what payroll
+ * already recovered; the cash leg follows by delta mirror (or moves
+ * account). Daybook daily-wage rows are edited in the Daybook, where
+ * their expense lives — editing them here would split the pair.
+ */
+export async function updateAdvance(input: {
+  id: string;
+  employeeId?: string;
+  date?: string;
+  amount?: number;
+  notes?: string | null;
+  cashAccountId?: string | null;
+  account?: CashKind;
+  clientToken?: string;
+}): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: adv } = await db.from("employee_advances").select("*").eq("id", input.id).maybeSingle();
+  if (!adv) return fail("Advance not found.");
+  if (isDaybookWage(adv)) return fail("This is a Daybook daily-wage record. Edit it in the Daybook expense so both records stay in step.");
+  if (adv.status === "reversed") return fail("A reversed advance cannot be edited.");
+  const amount = input.amount !== undefined ? roundMoney(input.amount) : Number(adv.amount);
+  if (!Number.isFinite(amount) || amount <= 0) return fail("Advance amount must be > 0.");
+  const recovered = Number(adv.recovered_amount) || 0;
+  if (amount < recovered) {
+    return fail(`Advance amount (${amount}) is below the ${recovered} already recovered by payroll. Reverse that payroll first.`);
+  }
+  if (input.employeeId && input.employeeId !== adv.employee_id && recovered > 0) {
+    return fail("This advance is partly recovered by payroll, so it cannot move to another employee. Reverse that payroll first.");
+  }
+  const account: CashKind = input.account ?? (adv.account as CashKind | null) ?? "cash";
+  const cashAccountId = input.cashAccountId !== undefined ? input.cashAccountId : (adv.cash_account_id ?? null);
+  const leg = await findCashLeg(db, "advance", adv.id);
+  const tokenTag = input.clientToken ? ` [edit:${input.clientToken}]` : "";
+  if (leg) {
+    const moved = (leg.cash_account_id ?? null) !== (cashAccountId ?? null)
+      || (leg.account ?? "cash") !== account;
+    if (moved) {
+      const back = await cashLeg(db, {
+        date: new Date().toISOString(), voucherType: "advance_edit", voucherId: adv.id,
+        voucherNo: `ADV-${String(adv.id).slice(0, 8).toUpperCase()}-E`,
+        account: (leg.account ?? "cash") as CashKind, cashAccountId: leg.cash_account_id ?? null,
+        debit: Number(leg.credit) || Number(adv.amount), credit: 0,
+        description: `Advance moved to another account${tokenTag}`,
+        settlementKind: "payroll", lineNo: 0, userId: gate.actor.userId,
+      });
+      if (!back.ok) return fail(back.error);
+      const out = await cashLeg(db, {
+        date: input.date ?? adv.date, voucherType: "advance_edit", voucherId: adv.id,
+        voucherNo: `ADV-${String(adv.id).slice(0, 8).toUpperCase()}-E`,
+        account, cashAccountId, debit: 0, credit: amount,
+        description: `Employee advance (edited account/amount)${tokenTag}`,
+        settlementKind: "payroll", lineNo: 1, userId: gate.actor.userId,
+      });
+      if (!out.ok) return fail(out.error);
+    } else {
+      const delta = roundMoney(amount - Number(adv.amount));
+      if (delta !== 0) {
+        const fix = await cashLeg(db, {
+          date: new Date().toISOString(), voucherType: "advance_edit", voucherId: adv.id,
+          voucherNo: `ADV-${String(adv.id).slice(0, 8).toUpperCase()}-E`,
+          account: (leg.account ?? "cash") as CashKind, cashAccountId: leg.cash_account_id ?? null,
+          debit: delta < 0 ? -delta : 0, credit: delta > 0 ? delta : 0,
+          description: `Advance amount edited ${adv.amount} -> ${amount}${tokenTag}`,
+          settlementKind: "payroll",
+          lineNo: await nextEditLineNo(db, "advance_edit", adv.id, tokenTag),
+          userId: gate.actor.userId,
+        });
+        if (!fix.ok) return fail(fix.error);
+      }
+    }
+  } else {
+    // Legacy advance with no cash leg: posting the full leg on edit
+    // would move cash today for money given earlier. Only post when
+    // the user explicitly picks an account in this edit.
+    if (input.account !== undefined || input.cashAccountId !== undefined) {
+      const out = await cashLeg(db, {
+        date: input.date ?? adv.date, voucherType: "advance", voucherId: adv.id,
+        voucherNo: `ADV-${String(adv.id).slice(0, 8).toUpperCase()}`,
+        account, cashAccountId, debit: 0, credit: amount,
+        description: `Employee advance — employee ${input.employeeId ?? adv.employee_id}`,
+        settlementKind: "payroll", userId: gate.actor.userId,
+      });
+      if (!out.ok) return fail(out.error);
+    }
+  }
+  const patch: Record<string, unknown> = {
+    employee_id: input.employeeId ?? adv.employee_id,
+    date: input.date ?? adv.date, amount,
+    notes: input.notes !== undefined ? input.notes : adv.notes,
+    status: recovered >= amount ? "recovered" : "open",
+  };
+  let { data: updated, error: uError } = await db.from("employee_advances")
+    .update({ ...patch, account, cash_account_id: cashAccountId })
+    .eq("id", input.id).select().single();
+  if (uError && isMissingRelation(uError)) {
+    ({ data: updated, error: uError } = await db.from("employee_advances")
+      .update(patch).eq("id", input.id).select().single());
+  }
+  if (uError) return fail(uError.message);
+  await logAudit(db, {
+    action: "update", entityType: "employee_advances", entityId: input.id,
+    before: { employee_id: adv.employee_id, amount: adv.amount, date: adv.date },
+    after: { employee_id: patch.employee_id, amount, date: patch.date },
+    userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  return { success: true, data: updated };
+}
+
+/**
+ * Per-row Delete of an advance: cash mirrored back (net of edits),
+ * row deleted verified. Partly-recovered advances block — reverse
+ * the payroll that recovered them first, so balances never strand.
+ */
+export async function deleteAdvance(id: string, reason?: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: adv } = await db.from("employee_advances").select("*").eq("id", id).maybeSingle();
+  if (!adv) return fail("Advance not found.");
+  if (isDaybookWage(adv)) return fail("This is a Daybook daily-wage record. Delete it in the Daybook expense so both records stay in step.");
+  if ((Number(adv.recovered_amount) || 0) > 0 && adv.status !== "reversed") {
+    return fail(`This advance has ${adv.recovered_amount} recovered by payroll. Reverse that payroll first, then delete the advance. Nothing was deleted.`);
+  }
+  const { data: legs } = await db.from("cash_ledger").select("*")
+    .eq("voucher_id", adv.id).in("voucher_type", ["advance", "advance_edit"]);
+  const byAccount = new Map<string, { account: CashKind; cashAccountId: string | null; net: number }>();
+  for (const l of (legs ?? []) as any[]) {
+    const key = `${l.account}|${l.cash_account_id ?? ""}`;
+    const entry = byAccount.get(key) ?? {
+      account: (l.account ?? "cash") as CashKind, cashAccountId: l.cash_account_id ?? null, net: 0,
+    };
+    entry.net = roundMoney(entry.net + (Number(l.credit) || 0) - (Number(l.debit) || 0));
+    byAccount.set(key, entry);
+  }
+  let lineNo = 0;
+  for (const entry of byAccount.values()) {
+    if (entry.net === 0) continue;
+    const mirror = await cashLeg(db, {
+      date: new Date().toISOString(), voucherType: "advance_reversal", voucherId: adv.id,
+      voucherNo: `ADV-${String(adv.id).slice(0, 8).toUpperCase()}-R`,
+      account: entry.account, cashAccountId: entry.cashAccountId,
+      debit: entry.net > 0 ? entry.net : 0, credit: entry.net < 0 ? -entry.net : 0,
+      description: `Advance deleted${reason?.trim() ? `: ${reason.trim()}` : ""}`,
+      settlementKind: "payroll", lineNo: lineNo++, userId: gate.actor.userId,
+    });
+    if (!mirror.ok) return fail(mirror.error);
+  }
+  const del = await deleteVerified(db, "employee_advances", id);
+  if (!del.ok) return fail(`${del.error} Cash already mirrored is unique-keyed, so retrying will not double-post it.`);
+  await logAudit(db, {
+    action: "delete", entityType: "employee_advances", entityId: id,
+    before: { employee_id: adv.employee_id, amount: adv.amount, date: adv.date, status: adv.status },
+    after: { deleted: true }, reason: reason?.trim() || null,
+    userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  return { success: true, data: { id, deleted: true } };
+}
+
+/**
+ * Hard-delete an employee (Owner/Admin only). Any attendance,
+ * payroll, advance or opening-balance history blocks it with counts —
+ * delete those entries first (their own Delete buttons) or deactivate
+ * instead. Lives here, not masters.ts, per Group C file ownership.
+ */
+export async function deleteEmployeeHard(id: string, reason?: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireRole(db, OWNER_ONLY);
+  if (!gate.ok) return fail(gate.error);
+  const { data: emp } = await db.from("employees").select("*").eq("id", id).maybeSingle();
+  if (!emp) return fail("Employee not found.");
+  const refs: { table: string; label: string }[] = [
+    { table: "attendance", label: "attendance mark(s)" },
+    { table: "payroll_periods", label: "payroll period(s)" },
+    { table: "employee_advances", label: "advance(s)" },
+    { table: "opening_balances", label: "opening balance row(s)" },
+  ];
+  const blockers: string[] = [];
+  for (const ref of refs) {
+    const { count, error: cError } = await db.from(ref.table)
+      .select("id", { count: "exact", head: true }).eq("employee_id", id);
+    if (cError) {
+      if (isMissingRelation(cError)) continue;
+      return fail(`Could not check ${ref.label} before deleting: ${cError.message}`);
+    }
+    if ((count ?? 0) > 0) blockers.push(`${count} ${ref.label}`);
+  }
+  if (blockers.length > 0) {
+    return fail(
+      `Cannot delete employee "${emp.full_name}" — they are used by ${blockers.join(", ")}. ` +
+      `Delete those entries first, then delete this employee, or deactivate them instead. Nothing was deleted.`,
+    );
+  }
+  const del = await deleteVerified(db, "employees", id);
+  if (!del.ok) return fail(del.error);
+  await logAudit(db, {
+    action: "delete", entityType: "employees", entityId: id,
+    before: emp as Record<string, unknown>, after: { deleted: true },
+    reason: reason?.trim() || null, userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  return { success: true, data: { id, deleted: true } };
 }
 
 export async function listAdvances(employeeId?: string): Promise<ActionResult> {

@@ -299,6 +299,73 @@ const PARTY_REFS: RefCheck[] = [
   { table: "stock_ledger", column: "party_id", label: "stock ledger entr(ies)" },
 ];
 
+
+const GODOWN_REFS: RefCheck[] = [
+  { table: "incoming_goods", column: "godown_id", label: "inward voucher(s)" },
+  { table: "production_batches", column: "godown_id", label: "production batch(es)" },
+  { table: "gate_passes", column: "godown_id", label: "gate pass(es)" },
+  { table: "machinery_jobs", column: "godown_id", label: "machinery job(s)" },
+  { table: "godown_transfers", column: "from_godown_id", label: "godown transfer(s) out" },
+  { table: "godown_transfers", column: "to_godown_id", label: "godown transfer(s) in" },
+  { table: "stock_adjustments", column: "godown_id", label: "stock adjustment(s)" },
+  { table: "stock_ledger", column: "godown_id", label: "stock ledger entr(ies)" },
+  { table: "purchases", column: "godown_id", label: "purchase(s)" },
+  { table: "bardana_ledger", column: "godown_id", label: "bardana ledger entr(ies)" },
+];
+
+const MACHINE_REFS: RefCheck[] = [
+  { table: "production_batches", column: "machine_id", label: "production batch(es)" },
+  { table: "machinery_jobs", column: "machine_id", label: "machinery job(s)" },
+];
+
+const PACKAGING_REFS: RefCheck[] = [
+  { table: "recipes", column: "packaging_type_id", label: "recipe(s)" },
+  { table: "production_batches", column: "packaging_type_id", label: "production batch(es)" },
+  { table: "packing_records", column: "packaging_type_id", label: "packing record(s)" },
+  { table: "packing_lines", column: "packaging_type_id", label: "packing line(s)" },
+  { table: "purchase_items", column: "packaging_type_id", label: "purchase item(s)" },
+  { table: "bardana_ledger", column: "packaging_type_id", label: "bardana ledger entr(ies)" },
+  { table: "gate_pass_items", column: "packaging_type_id", label: "gate pass item(s)" },
+];
+
+const EXPENSE_CATEGORY_REFS: RefCheck[] = [
+  { table: "expenses", column: "category_id", label: "expense(s)" },
+];
+
+const CASH_ACCOUNT_REFS: RefCheck[] = [
+  { table: "cash_ledger", column: "cash_account_id", label: "cash ledger entr(ies)" },
+  { table: "expenses", column: "cash_account_id", label: "expense(s)" },
+  { table: "customer_receipts", column: "cash_account_id", label: "customer receipt(s)" },
+  { table: "vendor_payments", column: "cash_account_id", label: "vendor payment(s)" },
+  { table: "cash_transfers", column: "from_account_id", label: "cash transfer(s) out" },
+  { table: "cash_transfers", column: "to_account_id", label: "cash transfer(s) in" },
+  { table: "payroll_payments", column: "cash_account_id", label: "payroll payment(s)" },
+];
+
+type MasterTable = "products" | "parties" | "godowns" | "machines" | "packaging_types" | "expense_categories" | "cash_accounts";
+const MASTER_REFS: Record<MasterTable, RefCheck[]> = {
+  products: PRODUCT_REFS,
+  parties: PARTY_REFS,
+  godowns: GODOWN_REFS,
+  machines: MACHINE_REFS,
+  packaging_types: PACKAGING_REFS,
+  expense_categories: EXPENSE_CATEGORY_REFS,
+  cash_accounts: CASH_ACCOUNT_REFS,
+};
+const MASTER_NOUN: Record<MasterTable, string> = {
+  products: "product", parties: "party", godowns: "godown", machines: "machine",
+  packaging_types: "packaging type", expense_categories: "expense category", cash_accounts: "cash account",
+};
+/** Opening rows that exist solely because of the master cascade with it
+ * (same rule as product/party); any other opening kind blocks. */
+const MASTER_OPENING: Partial<Record<MasterTable, { kind: string; column: string }>> = {
+  products: { kind: "stock", column: "product_id" },
+  parties: { kind: "party", column: "party_id" },
+  godowns: { kind: "stock", column: "godown_id" },
+  packaging_types: { kind: "bardana", column: "packaging_type_id" },
+  cash_accounts: { kind: "cash", column: "cash_account_id" },
+};
+
 /** Missing table/column = that migration is not live yet; the FK
  * cannot exist either, so skipping the check is safe. */
 function isMissingRelation(e: { code?: string; message?: string } | null): boolean {
@@ -327,7 +394,7 @@ async function countRefs(
 }
 
 async function deleteMaster(
-  table: "products" | "parties", id: string, reason?: string,
+  table: MasterTable, id: string, reason?: string,
 ): Promise<ActionResult> {
   try {
     if (!id) return fail("id is required");
@@ -337,26 +404,36 @@ async function deleteMaster(
     const { data: before, error: beforeError } = await supabase
       .from(table).select("*").eq("id", id).maybeSingle();
     if (beforeError) return fail(beforeError.message);
-    if (!before) return fail(table === "products" ? "Product not found." : "Party not found.");
+    if (!before) return fail(`${MASTER_NOUN[table][0].toUpperCase()}${MASTER_NOUN[table].slice(1)} not found.`);
     const name = String((before as { name?: string }).name ?? id);
-    const noun = table === "products" ? "product" : "party";
+    const noun = MASTER_NOUN[table];
 
-    const checked = await countRefs(supabase, table === "products" ? PRODUCT_REFS : PARTY_REFS, id);
+    const checked = await countRefs(supabase, MASTER_REFS[table], id);
     if ("error" in checked) return fail(checked.error);
     const blockers = [...checked.blockers];
 
     // Opening rows: matching kind cascades, any other kind blocks.
-    const openingKind = table === "products" ? "stock" : "party";
-    const openingColumn = table === "products" ? "product_id" : "party_id";
     let cascadeOpeningIds: string[] = [];
-    const { data: openings, error: openingsError } = await supabase
-      .from("opening_balances").select("id, balance_kind").eq(openingColumn, id);
-    if (openingsError && !isMissingRelation(openingsError)) {
-      return fail(`Could not check opening balances before deleting: ${openingsError.message}`);
+    const opening = MASTER_OPENING[table];
+    if (opening) {
+      const { data: openings, error: openingsError } = await supabase
+        .from("opening_balances").select("id, balance_kind").eq(opening.column, id);
+      if (openingsError && !isMissingRelation(openingsError)) {
+        return fail(`Could not check opening balances before deleting: ${openingsError.message}`);
+      }
+      for (const row of (openings ?? []) as { id: string; balance_kind: string }[]) {
+        if (row.balance_kind === opening.kind) cascadeOpeningIds.push(row.id);
+        else blockers.push(`1 opening balance row of kind "${row.balance_kind}"`);
+      }
     }
-    for (const row of (openings ?? []) as { id: string; balance_kind: string }[]) {
-      if (row.balance_kind === openingKind) cascadeOpeningIds.push(row.id);
-      else blockers.push(`1 opening balance row of kind "${row.balance_kind}"`);
+    // A cash account / packaging type carrying a non-zero opening or
+    // stock balance is money/bags on the books: deleting it would
+    // silently drop that balance, so it blocks until zeroed by an entry.
+    if (table === "cash_accounts" && Number((before as { opening_balance?: number }).opening_balance ?? 0) !== 0) {
+      blockers.push("a non-zero opening balance on the account itself");
+    }
+    if (table === "packaging_types" && Number((before as { current_stock?: number }).current_stock ?? 0) !== 0) {
+      blockers.push(`${Number((before as { current_stock?: number }).current_stock)} bag(s) of current stock`);
     }
 
     // Product only: non-opening stock-ledger rows block; opening-type
@@ -451,6 +528,24 @@ export async function deleteProduct(id: string, reason?: string): Promise<Action
 }
 export async function deleteParty(id: string, reason?: string): Promise<ActionResult> {
   return deleteMaster("parties", id, reason);
+}
+export async function deleteGodown(id: string, reason?: string): Promise<ActionResult> {
+  return deleteMaster("godowns", id, reason);
+}
+export async function deleteMachine(id: string, reason?: string): Promise<ActionResult> {
+  return deleteMaster("machines", id, reason);
+}
+export async function deletePackagingType(id: string, reason?: string): Promise<ActionResult> {
+  return deleteMaster("packaging_types", id, reason);
+}
+/** Expense-category / cash-account hard delete lives here (not
+ * finance.ts) so the Masters page has one delete surface; same
+ * guarded semantics: referenced rows block, opening rows cascade. */
+export async function deleteExpenseCategory(id: string, reason?: string): Promise<ActionResult> {
+  return deleteMaster("expense_categories", id, reason);
+}
+export async function deleteCashAccount(id: string, reason?: string): Promise<ActionResult> {
+  return deleteMaster("cash_accounts", id, reason);
 }
 
 function nonNegNumber(v: unknown, field: string): number | null {

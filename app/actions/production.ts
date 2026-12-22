@@ -283,11 +283,12 @@ export async function listRecipes(includeRetired = false): Promise<ActionResult>
     // version, name, output_product_id, recipe_items product/ratio).
     // Recipes are master data (code × version unique), not a growing
     // transaction log, so no row limit — the dialog needs the full
-    // active list to offer every recipe. Unused header columns
-    // (notes, packaging_type_id, status, created_at) are not shipped.
+    // active list to offer every recipe. Status ships too so the
+    // register can show Retire/Delete/Reactivate per row. Unused
+    // header columns (notes, packaging_type_id, created_at) are not shipped.
     let query = supabase
       .from("recipes")
-      .select("id, code, name, version, output_product_id, expected_yield_pct, recipe_items(product_id, required_ratio_pct)")
+      .select("id, code, name, version, status, output_product_id, expected_yield_pct, effective_from, recipe_items(product_id, required_ratio_pct)")
       .order("code")
       .order("version", { ascending: false });
     if (!includeRetired) query = query.eq("status", "active");
@@ -343,6 +344,7 @@ export async function createRecipe(input: {
    *  status stays active/retired as today. */
   effectiveFrom?: string | null;
   items: { productId: string; ratioPct: number; unit?: string }[];
+  clientToken?: string;
 }): Promise<ActionResult> {
   try {
     if (!input?.code?.trim() || !input?.name?.trim() || !input?.outputProductId) {
@@ -353,6 +355,8 @@ export async function createRecipe(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "recipe:create", input.clientToken);
+    if (replay) return replay;
     // Server-side is_active check (UI filtering is never trusted).
     const activeError = await checkProductsActive(supabase, [
       input.outputProductId,
@@ -409,6 +413,7 @@ export async function createRecipe(input: {
       await supabase.from("recipes").delete().eq("id", recipe.id);
       return fail(iError.message);
     }
+    await storeIdempotency(supabase, "recipe:create", input.clientToken, "recipe", recipe.id, recipe.code, { ...recipe, items: input.items });
     revalidateProduction();
     return ok({ ...recipe, items: input.items });
   } catch (e) {
@@ -430,6 +435,7 @@ export async function createRecipeVersion(input: {
   notes?: string;
   effectiveFrom?: string | null;
   items: { productId: string; ratioPct: number; unit?: string }[];
+  clientToken?: string;
 }): Promise<ActionResult> {
   try {
     if (!input?.code?.trim() || !input?.outputProductId) {
@@ -440,12 +446,14 @@ export async function createRecipeVersion(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "recipe:version", input.clientToken);
+    if (replay) return replay;
     const activeError = await checkProductsActive(supabase, [
       input.outputProductId,
       ...input.items.map((i) => i.productId),
     ]);
     if (activeError) return fail(activeError);
-    const { data: current, error: cError } = await supabase
+    let { data: current, error: cError } = await supabase
       .from("recipes")
       .select("*")
       .eq("code", input.code.trim())
@@ -453,23 +461,40 @@ export async function createRecipeVersion(input: {
       .order("version", { ascending: false })
       .limit(1)
       .single();
-    if (cError) return fail(`No active recipe found for code ${input.code.trim()}: ${cError.message}`);
+    if (cError || !current) {
+      // Editing a retired recipe: version from its latest row, so the
+      // corrected recipe comes back active at version + 1.
+      const latest = await supabase
+        .from("recipes")
+        .select("*")
+        .eq("code", input.code.trim())
+        .order("version", { ascending: false })
+        .limit(1)
+        .single();
+      if (latest.error || !latest.data) {
+        return fail(`No recipe found for code ${input.code.trim()}: ${latest.error?.message ?? cError?.message ?? "not found"}`);
+      }
+      current = latest.data;
+      cError = null;
+    }
     // Retire FIRST, then insert: with the single-active partial unique
     // index, inserting the new active version before retiring the old
     // one would violate the index. The retire is error-checked and
     // guarded on still-active, so a concurrent edit that retired this
     // version first fails here plainly instead of colliding silently.
-    const { data: retired, error: rError } = await supabase
-      .from("recipes")
-      .update({ status: "retired" })
-      .eq("id", current.id)
-      .eq("status", "active")
-      .select("id");
-    if (rError) return fail(`Could not retire the current version of ${input.code.trim()}: ${rError.message}`);
-    if (!retired?.length) {
-      return fail(
-        `Recipe ${input.code.trim()} was changed by someone else just now — reload the recipe list and try again.`,
-      );
+    if (current.status === "active") {
+      const { data: retired, error: rError } = await supabase
+        .from("recipes")
+        .update({ status: "retired" })
+        .eq("id", current.id)
+        .eq("status", "active")
+        .select("id");
+      if (rError) return fail(`Could not retire the current version of ${input.code.trim()}: ${rError.message}`);
+      if (!retired?.length) {
+        return fail(
+          `Recipe ${input.code.trim()} was changed by someone else just now — reload the recipe list and try again.`,
+        );
+      }
     }
     const { data: recipe, error } = await supabase
       .from("recipes")
@@ -490,7 +515,7 @@ export async function createRecipeVersion(input: {
       // Best-effort restore: the old version was retired but its
       // replacement failed, so put the old version back to active
       // rather than leaving the code with no active version.
-      await supabase.from("recipes").update({ status: "active" }).eq("id", current.id);
+      if (current.status === "active") await supabase.from("recipes").update({ status: "active" }).eq("id", current.id);
       if ((error as { code?: string }).code === "23505") {
         return fail(
           `Another active version of ${input.code.trim()} was created concurrently — reload the recipe list and try again.`,
@@ -508,9 +533,10 @@ export async function createRecipeVersion(input: {
     );
     if (iError) {
       await supabase.from("recipes").delete().eq("id", recipe.id);
-      await supabase.from("recipes").update({ status: "active" }).eq("id", current.id);
+      if (current.status === "active") await supabase.from("recipes").update({ status: "active" }).eq("id", current.id);
       return fail(iError.message);
     }
+    await storeIdempotency(supabase, "recipe:version", input.clientToken, "recipe", recipe.id, recipe.code, { ...recipe, items: input.items, previous_version_id: current.id });
     revalidateProduction();
     return ok({ ...recipe, items: input.items, previous_version_id: current.id });
   } catch (e) {
@@ -599,6 +625,7 @@ export async function createBatchDraft(input: {
   bagsConsumed?: number;
   packingRatePerBag?: number;
   damagedBags?: number;
+  clientToken?: string;
 }): Promise<ActionResult> {
   try {
     if (!input?.machineId || !input?.godownId || !input?.outputProductId) {
@@ -624,6 +651,8 @@ export async function createBatchDraft(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "batch:create", input.clientToken);
+    if (replay) return replay;
     // Server-side is_active check on every selected product.
     const activeError = await checkProductsActive(supabase, [
       input.outputProductId,
@@ -716,6 +745,7 @@ export async function createBatchDraft(input: {
       await supabase.from("production_batches").delete().eq("id", batch.id);
       return fail(oError.message);
     }
+    await storeIdempotency(supabase, "batch:create", input.clientToken, "batch", batch.id, batch.batch_no, { ...batch, inputs: inputRows, outputs: outputRows });
     revalidateProduction();
     return ok({ ...batch, inputs: inputRows, outputs: outputRows });
   } catch (e) {
@@ -745,6 +775,11 @@ export async function updateBatchDraft(
     bagsConsumed?: number;
     packingRatePerBag?: number;
     damagedBags?: number;
+    recipeId?: string;
+    date?: string;
+    notes?: string;
+    orderRef?: string | null;
+    operatorName?: string | null;
   },
 ): Promise<ActionResult> {
   try {
@@ -802,6 +837,11 @@ export async function updateBatchDraft(
         owner_party_id: input.ownerPartyId ?? null,
         customer_id: input.customerId ?? null,
         variance_reason: input.varianceReason?.trim() || null,
+        ...(input.recipeId !== undefined ? { recipe_id: input.recipeId ?? null } : {}),
+        ...(input.date !== undefined ? { date: input.date } : {}),
+        ...(input.notes !== undefined ? { notes: input.notes ?? null } : {}),
+        ...(input.orderRef !== undefined ? { order_ref: input.orderRef?.trim() || null } : {}),
+        ...(input.operatorName !== undefined ? { operator_name: input.operatorName?.trim() || null } : {}),
       })
       .eq("id", id)
       .eq("status", "draft")
@@ -1516,6 +1556,7 @@ export async function createPackingRecord(input: {
   /** Treatment inputs: RECORD-ONLY. They are stored and never deduct
    *  stock — no ledger row, no stock write of any kind is made here. */
   treatmentInputs?: { materialName: string; qty: number; unit?: string; note?: string }[];
+  clientToken?: string;
 }): Promise<ActionResult> {
   try {
     if (!input?.packagingTypeId) return fail("packagingTypeId is required");
@@ -1540,6 +1581,8 @@ export async function createPackingRecord(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "packing:create", input.clientToken);
+    if (replay) return replay;
     const activeError = await checkProductsActive(supabase, [input.outputProductId, input.sourceProductId]);
     if (activeError) return fail(activeError);
     // Bardana guard, aggregated per packaging type: duplicate lines
@@ -1669,6 +1712,7 @@ export async function createPackingRecord(input: {
       userId: by,
       userEmail: gate.actor.email,
     });
+    await storeIdempotency(supabase, "packing:create", input.clientToken, "packing", record.id, packingNo, record);
     revalidateProduction();
     return ok(record);
   } catch (e) {
@@ -1680,13 +1724,15 @@ export async function createPackingRecord(input: {
  * consumed (packed + damaged) go back into packaging stock with a
  * bardana ledger row, and the record is marked reversed. Batch-linked
  * packing is removed by deleting its batch instead. */
-export async function reversePackingRecord(id: string, reason: string): Promise<ActionResult> {
+export async function reversePackingRecord(id: string, reason: string, clientToken?: string): Promise<ActionResult> {
   try {
     if (!id) return fail("id is required");
     if (!reason?.trim()) return fail("A reason is mandatory to delete a packing record");
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "packing:reverse", clientToken);
+    if (replay) return replay;
     const { data: record, error } = await supabase.from("packing_records").select("*").eq("id", id).maybeSingle();
     if (error) return fail(error.message);
     if (!record) return fail("Packing record not found");
@@ -1752,6 +1798,7 @@ export async function reversePackingRecord(id: string, reason: string): Promise<
       userId: gate.actor.userId,
       userEmail: gate.actor.email,
     });
+    await storeIdempotency(supabase, "packing:reverse", clientToken, "packing", id, record.packing_no ?? "", updated);
     revalidateProduction();
     return ok(updated);
   } catch (e) {
@@ -1776,7 +1823,7 @@ export async function getProductionInitData(): Promise<ActionResult<{
       listGodowns(),
       listProducts(),
       listMachines(),
-      listRecipes(),
+      listRecipes(true),
       getStockSummary(),
       listPackagingTypes(),
       listParties(),
@@ -1827,6 +1874,392 @@ export async function getPackingInitData(): Promise<ActionResult<{
       processingTypes: pTypes,
       batches: (Array.isArray(bt.data) ? bt.data : []) as any[],
     });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+// ---------------- Recipe retire / delete / reactivate ----------------
+/** Retire a recipe version: it stops being offered for new batches;
+ * batches that ran it keep their recipe_id + version. Edit is
+ * createRecipeVersion (new active version, old retired). */
+export async function retireRecipe(id: string, reason?: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: before } = await supabase.from("recipes").select("*").eq("id", id).maybeSingle();
+    if (!before) return fail("Recipe not found");
+    if (before.status === "retired") return ok(before);
+    const { data, error } = await supabase
+      .from("recipes").update({ status: "retired" }).eq("id", id).eq("status", "active").select().single();
+    if (error) return fail(error.message);
+    await logAudit(supabase, {
+      action: "deactivate", entityType: "recipes", entityId: id, voucherNo: before.code,
+      before: { status: "active", version: before.version }, after: { status: "retired" },
+      reason: reason?.trim() || null, userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidateProduction();
+    return ok(data);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/** Bring a retired version back, only when its code has no other
+ * active version (the single-active rule createRecipe enforces). */
+export async function reactivateRecipe(id: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: before } = await supabase.from("recipes").select("*").eq("id", id).maybeSingle();
+    if (!before) return fail("Recipe not found");
+    if (before.status === "active") return ok(before);
+    const { data: active } = await supabase
+      .from("recipes").select("id, version").eq("code", before.code).eq("status", "active").limit(1);
+    if (active?.length) {
+      return fail(`Recipe ${before.code} already has an active version (v${active[0].version}) — retire it first, or edit the recipe to create a new version.`);
+    }
+    const { data, error } = await supabase
+      .from("recipes").update({ status: "active" }).eq("id", id).eq("status", "retired").select().single();
+    if (error) return fail(error.message);
+    await logAudit(supabase, {
+      action: "reactivate", entityType: "recipes", entityId: id, voucherNo: before.code,
+      before: { status: "retired", version: before.version }, after: { status: "active" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidateProduction();
+    return ok(data);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/** Guarded hard delete of one recipe version: blocked while any
+ * production batch ran it (history must keep its recipe). Its
+ * recipe_items go with it (they exist only for this version).
+ * Deleting the active version leaves the code with no active
+ * version until another is reactivated or created. */
+export async function deleteRecipe(id: string, reason?: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: before } = await supabase.from("recipes").select("*").eq("id", id).maybeSingle();
+    if (!before) return fail("Recipe not found");
+    const { count, error: cError } = await supabase
+      .from("production_batches").select("id", { count: "exact", head: true }).eq("recipe_id", id);
+    if (cError && !["42P01", "42703", "PGRST204", "PGRST205"].includes((cError as { code?: string }).code ?? "")) {
+      return fail(`Could not check production batches before deleting: ${cError.message}`);
+    }
+    if ((count ?? 0) > 0) {
+      return fail(`Cannot delete recipe ${before.code} v${before.version} — ${count} production batch(es) ran it. Retire it instead so history keeps its recipe. Nothing was deleted.`);
+    }
+    const { data: items, error: iError } = await supabase
+      .from("recipe_items").delete().eq("recipe_id", id).select("id");
+    if (iError) return fail(`Could not delete the recipe items: ${iError.message}. Nothing was deleted.`);
+    const { data: deleted, error: dError } = await supabase
+      .from("recipes").delete().eq("id", id).select("id");
+    if (dError || !deleted || deleted.length !== 1) {
+      return fail(
+        `Could not delete recipe ${before.code} v${before.version} — the database refused the delete (missing delete permission). Its ${(items ?? []).length} item(s) were already removed; retry after the permission is added.`,
+      );
+    }
+    await logAudit(supabase, {
+      action: "delete", entityType: "recipes", entityId: id, voucherNo: before.code,
+      before: { code: before.code, version: before.version, status: before.status },
+      after: { deleted: true, items: (items ?? []).length },
+      reason: reason?.trim() || null, userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidateProduction();
+    return ok({ id, code: before.code, version: before.version });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+// ---------------- Edit posted batch / packing (reverse + corrected repost) ----------------
+type BatchEditInput = {
+  recipeId?: string; machineId: string; godownId: string; plannedSizeKg: number;
+  date?: string; notes?: string; isCustomerOwned?: boolean; ownerPartyId?: string;
+  customerId?: string | null; orderRef?: string | null; operatorName?: string | null;
+  varianceReason?: string | null;
+  inputs: { productId: string; actualQtyKg: number; plannedQtyKg?: number; partyId?: string }[];
+  outputProductId: string; actualOutputKg: number;
+  byproductProductId?: string; byproductKg?: number; wasteKg?: number;
+  packagingTypeId?: string; bagsConsumed?: number; packingRatePerBag?: number; damagedBags?: number;
+};
+
+function batchInputFromRow(batch: Record<string, any>): BatchEditInput {
+  const inputs = (batch.production_batch_inputs ?? []) as any[];
+  const outputs = (batch.production_batch_outputs ?? []) as any[];
+  const finished = outputs.find((o) => o.output_type === "finished");
+  const byproduct = outputs.find((o) => o.output_type === "byproduct");
+  return {
+    recipeId: batch.recipe_id ?? undefined,
+    machineId: batch.machine_id, godownId: batch.godown_id,
+    plannedSizeKg: Number(batch.planned_size_kg) || Number(batch.actual_input_kg) || 0,
+    date: batch.date, notes: batch.notes ?? undefined,
+    isCustomerOwned: !!batch.is_customer_owned, ownerPartyId: batch.owner_party_id ?? undefined,
+    customerId: batch.customer_id ?? null, orderRef: batch.order_ref ?? null,
+    operatorName: batch.operator_name ?? null, varianceReason: batch.variance_reason ?? null,
+    inputs: inputs.map((i) => ({
+      productId: i.product_id, actualQtyKg: Number(i.actual_qty_kg) || 0,
+      plannedQtyKg: Number(i.planned_qty_kg) || 0, partyId: i.party_id ?? undefined,
+    })),
+    outputProductId: finished?.product_id ?? batch.output_product_id,
+    actualOutputKg: finished ? Number(finished.qty_kg) || 0 : Number(batch.actual_output_kg) || 0,
+    byproductProductId: byproduct?.product_id ?? batch.byproduct_product_id ?? undefined,
+    byproductKg: byproduct ? Number(byproduct.qty_kg) || 0 : Number(batch.byproduct_kg) || 0,
+    wasteKg: Number(batch.waste_kg) || 0,
+    packagingTypeId: batch.packaging_type_id ?? undefined,
+    bagsConsumed: Number(batch.bags_consumed) || 0,
+    packingRatePerBag: Number(batch.packing_rate_per_bag) || 0,
+    damagedBags: Number(batch.damaged_bags) || 0,
+  };
+}
+
+/**
+ * Edit a batch. Draft: rewritten in place. Posted: original reversed
+ * (inputs restored, outputs + bardana taken back), corrected batch
+ * created and posted — every stock/bardana effect reversed and
+ * re-posted. Pre-flight before reversing: outputs still on hand,
+ * corrected inputs available after the reversal restores the old
+ * ones, bardana available after restoration, variance gate satisfied.
+ * On corrected-post failure the original is re-posted as a fresh
+ * batch (rollback) and the error says so.
+ */
+export async function editBatch(id: string, input: BatchEditInput, clientToken?: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "batch:edit", clientToken);
+    if (replay) return replay;
+    const { data: original, error } = await supabase
+      .from("production_batches")
+      .select("*, production_batch_inputs(*), production_batch_outputs(*)")
+      .eq("id", id).maybeSingle();
+    if (error) return fail(error.message);
+    if (!original) return fail("Batch not found");
+    if (original.status === "draft") {
+      const updated = await updateBatchDraft(id, input);
+      if (!updated.success) return updated;
+      await storeIdempotency(supabase, "batch:edit", clientToken, "batch", id, original.batch_no, updated.data);
+      return updated;
+    }
+    if (original.status !== "posted") {
+      return fail(`Only a draft or posted batch can be edited (status: ${original.status})`);
+    }
+    // Mass balance + variance gate on the corrected values, up front.
+    const balanceError = validateMassBalance({
+      inputKg: input.inputs.reduce((s, i) => s + i.actualQtyKg, 0),
+      outputKg: input.actualOutputKg, byproductKg: input.byproductKg ?? 0, wasteKg: input.wasteKg ?? 0,
+    });
+    if (balanceError) return fail(`Cannot edit batch ${original.batch_no}: ${balanceError}. Nothing was changed.`);
+    const tolerance = await getVarianceTolerancePct(supabase);
+    const variances = input.inputs.map((i) => ({ ...variance(i.actualQtyKg, i.plannedQtyKg ?? 0) }));
+    if (varianceExceedsTolerance(variances, tolerance) && !(input.varianceReason ?? "").trim()) {
+      return fail(`Cannot edit batch ${original.batch_no}: an input variance exceeds the configured tolerance of ${tolerance}% — record a variance reason and save again. Nothing was changed.`);
+    }
+    // Net stock effect of reversing the original, per pool:
+    // +old inputs (their pools), -old outputs (owner pool).
+    const oldOwner: string | null = original.is_customer_owned ? original.owner_party_id ?? null : null;
+    const reversalNet = new Map<string, { godownId: string; productId: string; partyId: string | null; delta: number }>();
+    const addNet = (productId: string, partyId: string | null, delta: number) => {
+      const key = `${original.godown_id}|${productId}|${partyId ?? ""}`;
+      const cur = reversalNet.get(key);
+      reversalNet.set(key, { godownId: original.godown_id, productId, partyId, delta: roundWeight((cur?.delta ?? 0) + delta) });
+    };
+    for (const i of (original.production_batch_inputs ?? []) as any[]) {
+      addNet(i.product_id, i.party_id ?? null, Number(i.actual_qty_kg) || 0);
+    }
+    for (const o of (original.production_batch_outputs ?? []) as any[]) {
+      addNet(o.product_id, oldOwner, -(Number(o.qty_kg) || 0));
+    }
+    // Outputs must still be on hand to take back (reverseBatch rule),
+    // and corrected inputs must fit the post-reversal balances.
+    for (const pool of reversalNet.values()) {
+      if (pool.delta >= 0) continue;
+      const available = await stockBalance(supabase, pool.godownId, pool.productId, pool.partyId);
+      if (available < -pool.delta) {
+        return fail(`Cannot edit batch ${original.batch_no}: output product ${pool.productId} has only ${available} kg on hand, reversing needs ${-pool.delta} kg. Nothing was changed.`);
+      }
+    }
+    for (const need of aggregateQuantities(
+      input.inputs.map((i) => ({
+        productId: i.productId,
+        partyId: i.partyId ?? (input.isCustomerOwned ? input.ownerPartyId ?? null : null),
+        qtyKg: i.actualQtyKg,
+      })),
+    )) {
+      let available = await stockBalance(supabase, input.godownId, need.productId, need.partyId);
+      const net = reversalNet.get(`${input.godownId}|${need.productId}|${need.partyId ?? ""}`);
+      if (net) available = roundWeight(available + net.delta);
+      if (available < roundWeight(need.qtyKg)) {
+        return fail(`Cannot edit batch ${original.batch_no}: product ${need.productId} would have ${available} kg after reversing the original, corrected batch needs ${need.qtyKg} kg. Nothing was changed.`);
+      }
+    }
+    // Bardana: corrected bags must fit after the original's restore.
+    const newBags = Number(input.bagsConsumed ?? 0) + Number(input.damagedBags ?? 0);
+    if (input.packagingTypeId && newBags > 0) {
+      const { data: pkg } = await supabase
+        .from("packaging_types").select("current_stock").eq("id", input.packagingTypeId).maybeSingle();
+      let available = Number(pkg?.current_stock ?? 0);
+      if (original.packaging_type_id === input.packagingTypeId) {
+        available += Number(original.bags_consumed ?? 0) + Number(original.damaged_bags ?? 0);
+      }
+      if (available < newBags) {
+        return fail(`Cannot edit batch ${original.batch_no}: ${available} bags available after restoring the original, corrected batch needs ${newBags}. Nothing was changed.`);
+      }
+    }
+    const token = clientToken ?? `batch-edit-${id}-${Date.now()}`;
+    const reversed = await reverseBatch(id, `Edit of ${original.batch_no}: corrected entry follows`, `${token}:reverse`);
+    if (!reversed.success) return fail(reversed.error ?? "Could not reverse the original batch. Nothing was changed.");
+    const rollback = async (why: string): Promise<ActionResult> => {
+      const clone = await createBatchDraft({ ...batchInputFromRow(original), clientToken: `${token}:rollback-create` });
+      if (clone.success && (clone.data as { id?: string })?.id) {
+        const reposted = await postBatch((clone.data as { id: string }).id, `${token}:rollback-post`, original.variance_reason ?? undefined);
+        if (reposted.success) {
+          return fail(`${why} The original batch was restored as ${(reposted.data as { batch_no?: string })?.batch_no ?? "a new batch"} — stock is back as it was.`);
+        }
+      }
+      return fail(`${why} The original ${original.batch_no} is reversed and could not be restored automatically — re-enter it from the batch list.`);
+    };
+    const created = await createBatchDraft({ ...input, clientToken: `${token}:create` });
+    if (!created.success || !(created.data as { id?: string })?.id) {
+      return rollback(`Could not create the corrected batch: ${created.error ?? "unknown error"}.`);
+    }
+    const newId = (created.data as { id: string }).id;
+    const posted = await postBatch(newId, `${token}:post`, input.varianceReason ?? undefined);
+    if (!posted.success) {
+      const draftNo = (created.data as { batch_no?: string }).batch_no ?? newId;
+      const result = await rollback(`Could not post the corrected batch ${draftNo}: ${posted.error ?? "unknown error"}.`);
+      return fail(`${result.error} The corrected draft ${draftNo} is kept in the list.`);
+    }
+    await logAudit(supabase, {
+      action: "update", entityType: "production_batch", entityId: id, voucherNo: original.batch_no,
+      before: { status: "posted" },
+      after: { status: "reversed", corrected_batch_id: newId },
+      reason: `Edit of ${original.batch_no}`,
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    await storeIdempotency(supabase, "batch:edit", clientToken, "batch", newId, (posted.data as { batch_no?: string })?.batch_no ?? "", posted.data);
+    revalidateProduction();
+    return ok(posted.data);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+type PackingEditInput = Parameters<typeof createPackingRecord>[0];
+
+/**
+ * Edit a standalone packing record: original reversed (bardana
+ * restored), corrected record created (bardana re-consumed). Batch-
+ * linked packing is edited through its batch. Same pre-flight +
+ * rollback contract as editBatch.
+ */
+export async function editPackingRecord(id: string, input: PackingEditInput, clientToken?: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "packing:edit", clientToken);
+    if (replay) return replay;
+    const { data: original, error } = await supabase.from("packing_records").select("*").eq("id", id).maybeSingle();
+    if (error) return fail(error.message);
+    if (!original) return fail("Packing record not found");
+    if (original.job_or_batch_id) {
+      return fail("This packing belongs to a production batch — edit the batch to change its packing and stock together");
+    }
+    if (original.status !== "posted") {
+      return fail(`Only a posted packing record can be edited (status: ${original.status})`);
+    }
+    const { data: billed } = await supabase
+      .from("customer_invoices").select("invoice_no")
+      .eq("source_type", "packing").eq("source_id", id).eq("status", "posted").limit(1);
+    if (billed?.length) {
+      return fail(`Cannot edit packing ${original.packing_no ?? id}: invoice ${billed[0].invoice_no} already bills it — delete that invoice first, then edit. Nothing was changed.`);
+    }
+    const { data: oldLines } = await supabase.from("packing_lines").select("*").eq("packing_record_id", id);
+    const { data: oldTreatments } = await supabase.from("packing_treatment_inputs").select("*").eq("packing_record_id", id);
+    // Bardana the reversal restores, per type (lines + damaged on header type).
+    const restored = new Map<string, number>();
+    if ((oldLines ?? []).length) {
+      for (const l of oldLines as any[]) restored.set(l.packaging_type_id, (restored.get(l.packaging_type_id) ?? 0) + (Number(l.bags) || 0));
+    } else if (original.packaging_type_id) {
+      restored.set(original.packaging_type_id, Number(original.bags_count) || 0);
+    }
+    if (original.packaging_type_id) {
+      restored.set(original.packaging_type_id, (restored.get(original.packaging_type_id) ?? 0) + (Number(original.damaged_bags) || 0));
+    }
+    // Bardana the corrected record needs, per type.
+    const newLines = input.lines?.length
+      ? input.lines
+      : [{ packagingTypeId: input.packagingTypeId, bags: input.bagsPacked, packedKg: input.packedKg }];
+    const needed = new Map<string, number>();
+    for (const l of newLines) needed.set(l.packagingTypeId, (needed.get(l.packagingTypeId) ?? 0) + l.bags);
+    needed.set(input.packagingTypeId, (needed.get(input.packagingTypeId) ?? 0) + (input.damagedBags ?? 0));
+    for (const [typeId, qty] of needed) {
+      if (!(qty > 0)) continue;
+      const { data: pkg } = await supabase.from("packaging_types").select("current_stock").eq("id", typeId).maybeSingle();
+      const available = Number(pkg?.current_stock ?? 0) + (restored.get(typeId) ?? 0);
+      if (available < qty) {
+        return fail(`Cannot edit packing ${original.packing_no ?? id}: ${available} bags of this type available after restoring the original, corrected entry needs ${qty}. Nothing was changed.`);
+      }
+    }
+    const token = clientToken ?? `packing-edit-${id}-${Date.now()}`;
+    const reversed = await reversePackingRecord(id, `Edit of ${original.packing_no ?? id}: corrected entry follows`, `${token}:reverse`);
+    if (!reversed.success) return fail(reversed.error ?? "Could not reverse the original packing record. Nothing was changed.");
+    const rollback = async (why: string): Promise<ActionResult> => {
+      const clone = await createPackingRecord({
+        packagingTypeId: original.packaging_type_id,
+        outputProductId: original.output_product_id ?? undefined,
+        bagsPacked: Number(original.bags_count) || 0,
+        damagedBags: Number(original.damaged_bags) || 0,
+        packingRatePerBag: Number(original.packing_rate) || 0,
+        packedKg: Number(original.total_packed_kg) || 0,
+        lines: (oldLines ?? []).length
+          ? (oldLines as any[]).map((l) => ({ packagingTypeId: l.packaging_type_id, bags: Number(l.bags) || 0, packedKg: Number(l.packed_kg) || 0 }))
+          : undefined,
+        partyId: original.party_id ?? undefined,
+        processingType: original.processing_type ?? undefined,
+        sourceProductId: original.source_product_id ?? undefined,
+        netWeightKg: original.net_weight_kg ?? undefined,
+        processingAmount: Number(original.processing_amount) || 0,
+        manualPackingFee: original.manual_packing_fee ?? undefined,
+        notes: original.notes ?? undefined,
+        treatmentInputs: (oldTreatments ?? []).map((t: any) => ({
+          materialName: t.material_name, qty: Number(t.qty) || 0, unit: t.unit ?? "kg", note: t.note ?? undefined,
+        })),
+        clientToken: `${token}:rollback-create`,
+      });
+      if (clone.success) {
+        return fail(`${why} The original packing was restored as ${(clone.data as { packing_no?: string })?.packing_no ?? "a new record"} — bardana stock is back as it was.`);
+      }
+      return fail(`${why} The original ${original.packing_no ?? id} is reversed and could not be restored automatically — re-enter it from the packing list.`);
+    };
+    const created = await createPackingRecord({ ...input, clientToken: `${token}:create` });
+    if (!created.success) {
+      return rollback(`Could not create the corrected packing record: ${created.error ?? "unknown error"}.`);
+    }
+    await logAudit(supabase, {
+      action: "update", entityType: "packing_record", entityId: id, voucherNo: original.packing_no,
+      before: { status: "posted" },
+      after: { status: "reversed", corrected_packing_id: (created.data as { id?: string })?.id ?? null },
+      reason: `Edit of ${original.packing_no ?? id}`,
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    await storeIdempotency(supabase, "packing:edit", clientToken, "packing", (created.data as { id?: string })?.id ?? id, (created.data as { packing_no?: string })?.packing_no ?? "", created.data);
+    revalidateProduction();
+    return ok(created.data);
   } catch (e) {
     return fail(errMessage(e));
   }

@@ -103,7 +103,8 @@ function cleanModelReply(raw: string): string {
 async function runOpenRouterAgent(
   messages: ChatMessage[],
   actor: { userId: string; email: string | null; role: string; displayName?: string | null },
-  apiKey: string
+  apiKey: string,
+clientToken?: string
 ): Promise<AgentRunResponse> {
   const primaryModel = process.env.OPENROUTER_MODEL || 'openrouter/free'
   const fallbackModels = [
@@ -190,7 +191,7 @@ async function runOpenRouterAgent(
         args = {}
       }
 
-      const executionResult = await executeArcoTool(tc.function.name, args || {}, actor)
+      const executionResult = await executeArcoTool(tc.function.name, args || {}, actor, clientToken)
       actionsExecuted.push(executionResult)
 
       openAiMessages.push({
@@ -215,7 +216,8 @@ async function runOpenRouterAgent(
 async function runGeminiAgent(
   messages: ChatMessage[],
   actor: { userId: string; email: string | null; role: string; displayName?: string | null },
-  apiKey: string
+  apiKey: string,
+clientToken?: string
 ): Promise<AgentRunResponse> {
   const modelName = process.env.GEMINI_MODEL || 'gemini-2.5-flash'
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`
@@ -279,7 +281,7 @@ async function runGeminiAgent(
     }
 
     const { name: toolName, args: toolArgs } = functionCallPart.functionCall
-    const executionResult = await executeArcoTool(toolName, toolArgs || {}, actor)
+    const executionResult = await executeArcoTool(toolName, toolArgs || {}, actor, clientToken)
     actionsExecuted.push(executionResult)
 
     contents.push(candidate.content)
@@ -310,19 +312,20 @@ async function runGeminiAgent(
 
 export async function runArcoAgent(
   messages: ChatMessage[],
-  actor: { userId: string; email: string | null; role: string; displayName?: string | null }
+  actor: { userId: string; email: string | null; role: string; displayName?: string | null },
+  clientToken?: string
 ): Promise<AgentRunResponse> {
   const openRouterKey = process.env.OPENROUTER_API_KEY
   const geminiKey = process.env.GEMINI_API_KEY
 
   if (openRouterKey) {
     try {
-      return await runOpenRouterAgent(messages, actor, openRouterKey)
+      return await runOpenRouterAgent(messages, actor, openRouterKey, clientToken)
     } catch (err: any) {
       console.error('OpenRouter execution error:', err?.message || err)
       if (geminiKey) {
         try {
-          return await runGeminiAgent(messages, actor, geminiKey)
+          return await runGeminiAgent(messages, actor, geminiKey, clientToken)
         } catch (geminiErr: any) {
           console.error('Gemini fallback failed:', geminiErr?.message || geminiErr)
         }
@@ -336,7 +339,7 @@ export async function runArcoAgent(
 
   if (geminiKey) {
     try {
-      return await runGeminiAgent(messages, actor, geminiKey)
+      return await runGeminiAgent(messages, actor, geminiKey, clientToken)
     } catch (err: any) {
       return {
         reply: `⚠️ **AI Service Error**: ${err?.message || 'Error connecting to Gemini AI.'}`,
@@ -363,7 +366,8 @@ async function runOpenRouterAgentWithStreaming(
   messages: ChatMessage[],
   actor: { userId: string; email: string | null; role: string; displayName?: string | null },
   apiKey: string,
-  sendEvent: (event: StreamEvent) => void
+  sendEvent: (event: StreamEvent) => void,
+  clientToken?: string
 ): Promise<void> {
   const primaryModel = process.env.OPENROUTER_MODEL || 'openrouter/free'
   const fallbackModels = [
@@ -466,7 +470,7 @@ async function runOpenRouterAgentWithStreaming(
         args = {}
       }
 
-      const executionResult = await executeArcoTool(tc.function.name, args || {}, actor)
+      const executionResult = await executeArcoTool(tc.function.name, args || {}, actor, clientToken)
       sendEvent({ type: 'action', action: executionResult })
       sendEvent({ type: 'status', message: `Processed ${executionResult.action}. Formulating response...` })
 
@@ -489,7 +493,8 @@ async function runOpenRouterAgentWithStreaming(
 
 export function createAgentStream(
   messages: ChatMessage[],
-  actor: { userId: string; email: string | null; role: string; displayName?: string | null }
+  actor: { userId: string; email: string | null; role: string; displayName?: string | null },
+  clientToken?: string
 ): ReadableStream {
   const encoder = new TextEncoder()
 
@@ -509,7 +514,7 @@ export function createAgentStream(
 
         if (openRouterKey) {
           try {
-            await runOpenRouterAgentWithStreaming(messages, actor, openRouterKey, sendEvent)
+            await runOpenRouterAgentWithStreaming(messages, actor, openRouterKey, sendEvent, clientToken)
             sendEvent({ type: 'done' })
             return
           } catch (err: any) {
@@ -521,7 +526,7 @@ export function createAgentStream(
           }
         }
 
-        const response = await runArcoAgent(messages, actor)
+        const response = await runArcoAgent(messages, actor, clientToken)
         for (const act of response.actionsExecuted) {
           sendEvent({ type: 'action', action: act })
         }

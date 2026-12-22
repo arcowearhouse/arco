@@ -142,3 +142,33 @@ export function computePayroll(input: ComputePayrollInput): PayrollBreakdown {
   const netPayable = Math.max(0, roundMoney(grossPay - advanceRecovered - deductions));
   return { basePay, overtimePay: ot, bonus, grossPay, advanceRecovered, deductions, netPayable };
 }
+
+/**
+ * Period status from net/paid (Group C Edit/Delete): a paid period
+ * un-sticks when a payment is edited/deleted or net payable grows.
+ * Draft/reversed keep their status.
+ */
+export function payrollPeriodStatus(net: number, paid: number, current: string): string {
+  if (current === "draft" || current === "reversed") return current;
+  if (paid <= 0) return "approved";
+  return roundMoney(net - paid) <= 0 ? "paid" : "partially_paid";
+}
+
+/** Net payable after a per-row period edit (bonus/deductions/previous
+ * balance), keeping base/overtime/advance-recovery/adjustment snapshots. */
+export function payrollNetAfterEdit(input: {
+  basePay: number;
+  overtimePay: number;
+  bonus: number;
+  advanceRecovery: number;
+  deductions: number;
+  previousBalance: number;
+  adjustmentAmount?: number;
+}): { grossPay: number; netPayable: number } {
+  const grossPay = roundMoney(input.basePay + input.overtimePay + input.bonus);
+  const netPayable = Math.max(0, roundMoney(
+    grossPay - input.advanceRecovery - input.deductions
+    + input.previousBalance + (input.adjustmentAmount ?? 0),
+  ));
+  return { grossPay, netPayable };
+}

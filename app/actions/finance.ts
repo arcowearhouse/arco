@@ -47,6 +47,7 @@ import {
 } from "./auth-helpers";
 import { logAudit } from "@/lib/audit";
 import { isUniqueViolation } from "@/lib/idempotency";
+import { trimAllocations } from "@/lib/posted-edit";
 import {
   roundMoney,
   cashRunningBalance,
@@ -920,12 +921,12 @@ export async function reversePurchase(id: string, reason: string): Promise<Actio
     // for part of this purchase. Reversing the whole purchase as well
     // would double-apply every return (double stock-out, double
     // credit), so reversal is blocked while a posted return exists.
-    // There is no return-reversal action yet: a blocked purchase stays
-    // blocked until one is added (see final report / coordinator note).
+    // reversePurchaseReturn exists for exactly that: delete the
+    // returns first, then this reversal can proceed.
     const { data: postedReturns } = await db.from("purchase_returns").select("id")
       .eq("purchase_id", id).eq("status", "posted").limit(1);
     if ((postedReturns ?? []).length > 0) {
-      return fail("Purchase has posted returns; reversing it would double-apply those returns. Reverse the returns first (no return-reversal action exists yet), then reverse the purchase.");
+      return fail("Purchase has posted returns; reversing it would double-apply those returns. Delete (reverse) the returns first from the Purchase Returns list, then reverse the purchase.");
     }
     const { data: items } = await db.from("purchase_items").select("*").eq("purchase_id", id);
     if (purchase.receipt_status === "received") {
@@ -3384,12 +3385,18 @@ export async function createPartyAdjustment(input: {
   direction: "debit" | "credit";
   reason: string;
   date?: string;
+  /** Duplicate guard: a double-click / retry with the same token
+   *  replays the original adjustment instead of posting a second one.
+   *  Stored in idempotency_keys (adjustments have no header table). */
+  clientToken?: string;
 }): Promise<ActionResult> {
   const { db, error } = await getDb();
   if (!db) return fail(error);
   const gate = await requireWrite(db);
   if ("error" in gate) return fail(gate.error);
   try {
+    const replay = await checkFinanceIdempotency(db, "party_adjustment:create", input.clientToken);
+    if (replay) return replay;
     if (!input.partyId) return fail("partyId is required.");
     const amount = pos(input.amount, "amount");
     if (amount === null) return fail("Adjustment amount must be > 0.");
@@ -3414,13 +3421,12 @@ export async function createPartyAdjustment(input: {
       reason: input.reason.trim(),
       userId: gate.actor.userId, userEmail: gate.actor.email,
     });
-    return {
-      success: true,
-      data: {
-        voucherNo, partyId: input.partyId, amount, direction: input.direction,
-        delta, entryType: "adjustment", reason: input.reason.trim(), date,
-      },
+    const result = {
+      voucherNo, partyId: input.partyId, amount, direction: input.direction,
+      delta, entryType: "adjustment", reason: input.reason.trim(), date,
     };
+    await storeFinanceIdempotency(db, "party_adjustment:create", input.clientToken, "party_adjustment", voucherNo, voucherNo, result);
+    return { success: true, data: result };
   } catch (err) {
     return fail(errMsg(err));
   }
@@ -3945,6 +3951,1064 @@ export async function deleteOpeningBalance(id: string): Promise<ActionResult> {
 // Keep AppRole import used for future allow-list extension points.
 export type { AppRole };
 
+
+// ------------------------------------------------- Edit/Delete completion
+//
+// Draft entries edit in place (nothing has moved yet). A POSTED entry
+// is never edited in place — its ledger rows carry a unique
+// (voucher, line) identity, so re-posting under the same voucher would
+// collide with its own history. Edit on a posted entry therefore
+// creates a corrected entry, reverses the original with the mandatory
+// reason, and posts the correction, so cash / party / stock /
+// payable / receivable effects are fully reversed and re-posted.
+// Order is deliberate: the corrected DRAFT is created first (a create
+// failure leaves the original untouched), the original is reversed
+// next (a reversal failure deletes the corrected draft), and the
+// correction is posted last after pre-validating everything posting
+// checks — if posting still fails, a clone of the original is
+// re-created and posted as compensation and the failure says so.
+// Every edit takes a clientToken (submission token from the dialog):
+// a double-click / retry replays the same corrected entry instead of
+// creating a second one.
+
+async function checkFinanceIdempotency(
+  db: Db,
+  scope: string,
+  clientToken?: string,
+): Promise<ActionResult | null> {
+  if (!clientToken) return null;
+  const { data, error } = await db
+    .from("idempotency_keys")
+    .select("result")
+    .eq("client_token", clientToken)
+    .eq("scope", scope)
+    .maybeSingle();
+  if (!error && data) return { success: true, data: (data as { result: unknown }).result };
+  return null;
+}
+
+async function storeFinanceIdempotency(
+  db: Db,
+  scope: string,
+  clientToken: string | undefined,
+  voucherType: string,
+  voucherId: string,
+  voucherNo: string,
+  result: unknown,
+): Promise<void> {
+  if (!clientToken) return;
+  await db.from("idempotency_keys").upsert(
+    { client_token: clientToken, scope, voucher_type: voucherType, voucher_id: voucherId, voucher_no: voucherNo, result },
+    { onConflict: "client_token,scope" },
+  );
+}
+
+/** Edits a DRAFT purchase in place (header + lines, totals recomputed). */
+export async function updatePurchaseDraft(id: string, input: PurchaseInput): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    const { data: purchase } = await db.from("purchases").select("id, purchase_no, status").eq("id", id).maybeSingle();
+    if (!purchase) return fail("Purchase not found.");
+    if (purchase.status !== "draft") return fail("Only a draft purchase can be edited in place — edit a posted purchase to create a corrected entry instead.");
+    if (!input.vendorId) return fail("vendorId is required.");
+    if (!input.items?.length) return fail("At least one purchase line is required.");
+    const lines = [];
+    let subtotal = 0;
+    for (const item of input.items) {
+      const qty = nonNeg(item.quantity, "quantity");
+      const price = nonNeg(item.unitPrice, "unitPrice");
+      if (qty === null || price === null) return fail("Quantities and unit prices must be >= 0.");
+      if (item.itemType === "seed" && !item.productId) return fail("Seed lines need a productId.");
+      if (item.itemType === "packaging" && !item.packagingTypeId) return fail("Packaging lines need a packagingTypeId.");
+      const lineTotal = roundMoney(qty * price);
+      subtotal = roundMoney(subtotal + lineTotal);
+      lines.push({
+        product_id: item.itemType === "seed" ? item.productId : null,
+        packaging_type_id: item.itemType === "packaging" ? item.packagingTypeId : null,
+        item_type: item.itemType, quantity: qty, bags_count: item.bagsCount ?? 0,
+        unit: item.unit ?? "kg", unit_price: price, line_total: lineTotal,
+      });
+    }
+    const discount = nonNeg(input.discountAmount ?? 0, "discount");
+    const tax = nonNeg(input.taxAmount ?? 0, "tax");
+    if (discount === null || tax === null) return fail("Discount/tax must be >= 0.");
+    const total = roundMoney(subtotal - discount + tax);
+    const { data, error: uError } = await db.from("purchases").update({
+      vendor_id: input.vendorId, invoice_ref: input.invoiceRef ?? null,
+      godown_id: input.godownId ?? null, receipt_status: input.receiptStatus ?? "received",
+      discount_amount: discount, tax_amount: tax, total_amount: total, balance_amount: total,
+      notes: input.notes ?? null, ...(input.date ? { date: input.date } : {}),
+    }).eq("id", id).eq("status", "draft").select().single();
+    if (uError) return fail(uError.message);
+    const { error: delError } = await db.from("purchase_items").delete().eq("purchase_id", id);
+    if (delError) return fail(delError.message);
+    const { error: lError } = await db.from("purchase_items").insert(lines.map((l) => ({ ...l, purchase_id: id })));
+    if (lError) return fail(lError.message);
+    await logAudit(db, {
+      action: "update", entityType: "purchases", entityId: id,
+      voucherNo: purchase.purchase_no, after: { total_amount: total, status: "draft" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidatePath("/purchases");
+    return { success: true, data };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/**
+ * Edit a POSTED purchase: corrected purchase created + posted, original
+ * reversed with reason. Blocked while payments or posted returns stand
+ * against it (reverse those first — same guards as reversePurchase).
+ * `items` may be omitted to preserve the original lines exactly
+ * (header-only correction); when given they replace the lines.
+ */
+export async function editPostedPurchase(
+  id: string,
+  input: Omit<PurchaseInput, "items" | "clientToken"> & {
+    items?: PurchaseItemInput[];
+    reason: string;
+    clientToken?: string;
+  },
+): Promise<ActionResult> {
+  if (!input.reason?.trim()) return fail("A reason is mandatory to edit a posted purchase.");
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: original } = await db.from("purchases").select("*").eq("id", id).maybeSingle();
+  if (!original) return fail("Purchase not found.");
+  if (input.clientToken) {
+    const existing = await byToken(db, "purchases", input.clientToken);
+    if (existing && existing.id !== id && original.status === "reversed" && existing.status === "posted") {
+      return { success: true, data: { corrected: existing, original, replayed: true } };
+    }
+  }
+  if (original.status !== "posted") return fail("Only a posted purchase is edited this way — a draft edits in place.");
+  if (Number(original.paid_amount) > 0) {
+    return fail("Purchase has payments allocated; reverse the payments first (Vendor payments list), then edit the purchase.");
+  }
+  const { data: postedReturns } = await db.from("purchase_returns").select("id")
+    .eq("purchase_id", id).eq("status", "posted").limit(1);
+  if ((postedReturns ?? []).length > 0) {
+    return fail("Purchase has posted returns; delete (reverse) those returns first, then edit the purchase.");
+  }
+  let items = input.items;
+  if (!items?.length) {
+    const { data: origItems } = await db.from("purchase_items").select("*").eq("purchase_id", id);
+    items = (origItems ?? []).map((it: Record<string, unknown>) => ({
+      itemType: it.item_type as "seed" | "packaging",
+      productId: (it.product_id as string | null) ?? null,
+      packagingTypeId: (it.packaging_type_id as string | null) ?? null,
+      quantity: Number(it.quantity) || 0, bagsCount: Number(it.bags_count) || 0,
+      unit: (it.unit as string) ?? "kg", unitPrice: Number(it.unit_price) || 0,
+    }));
+  }
+  if ((input.receiptStatus ?? original.receipt_status) === "received"
+    && items.some((i) => i.itemType === "seed") && !(input.godownId ?? original.godown_id)) {
+    return fail("A godown is required to receive seed stock.");
+  }
+  const created = await createPurchase({
+    vendorId: input.vendorId, date: input.date ?? original.date,
+    invoiceRef: input.invoiceRef, godownId: input.godownId ?? original.godown_id,
+    receiptStatus: input.receiptStatus ?? original.receipt_status,
+    discountAmount: input.discountAmount ?? Number(original.discount_amount) ?? 0,
+    taxAmount: input.taxAmount ?? Number(original.tax_amount) ?? 0,
+    notes: input.notes, clientToken: input.clientToken, items,
+  });
+  if (!created.success || !(created.data as { id?: string })?.id) {
+    return fail(created.error ?? "Could not create the corrected purchase; the original is unchanged.");
+  }
+  const correctedId = (created.data as { id: string }).id;
+  const reversed = await reversePurchase(id, `Edit correction: ${input.reason.trim()}`);
+  if (!reversed.success) {
+    await deletePurchaseDraft(correctedId);
+    return fail(reversed.error ?? "Could not reverse the original purchase; nothing was changed.");
+  }
+  const posted = await postPurchase(correctedId, { reason: `Correction of ${original.purchase_no}: ${input.reason.trim()}` });
+  if (!posted.success) {
+    // Compensation: re-create the original so the vendor payable and
+    // stock return to exactly what they were before the edit.
+    const { data: origItems } = await db.from("purchase_items").select("*").eq("purchase_id", id);
+    const restore = await createPurchase({
+      vendorId: original.vendor_id, date: original.date, invoiceRef: original.invoice_ref ?? undefined,
+      godownId: original.godown_id, receiptStatus: original.receipt_status,
+      discountAmount: Number(original.discount_amount) || 0, taxAmount: Number(original.tax_amount) || 0,
+      notes: original.notes ?? undefined,
+      clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+      items: (origItems ?? []).map((it: Record<string, unknown>) => ({
+        itemType: it.item_type as "seed" | "packaging",
+        productId: (it.product_id as string | null) ?? null,
+        packagingTypeId: (it.packaging_type_id as string | null) ?? null,
+        quantity: Number(it.quantity) || 0, bagsCount: Number(it.bags_count) || 0,
+        unit: (it.unit as string) ?? "kg", unitPrice: Number(it.unit_price) || 0,
+      })),
+    });
+    const restoreId = (restore.data as { id?: string } | undefined)?.id;
+    const restored = restoreId ? await postPurchase(restoreId) : restore;
+    return fail(
+      `Corrected purchase could not be posted (${posted.error ?? "unknown error"}). ` +
+      (restored.success
+        ? `The original was restored as ${(restored.data as { purchase_no?: string })?.purchase_no ?? "a new purchase"}.`
+        : `Restoring the original also failed (${restored.error ?? "unknown error"}) — check Purchases before re-entering.`),
+    );
+  }
+  await logAudit(db, {
+    action: "update", entityType: "purchases", entityId: correctedId,
+    voucherNo: (posted.data as { purchase_no?: string })?.purchase_no,
+    before: { purchase_no: original.purchase_no, total_amount: original.total_amount },
+    after: { total_amount: (posted.data as { total_amount?: number })?.total_amount },
+    reason: input.reason.trim(), userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  revalidatePath("/purchases");
+  return { success: true, data: { corrected: posted.data, original: reversed.data } };
+}
+
+/** Edits a DRAFT purchase return in place (reason + lines). */
+export async function updatePurchaseReturnDraft(
+  id: string,
+  input: { reason: string; date?: string; items: { purchaseItemId: string; quantity: number; unitPrice: number }[] },
+): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    const { data: ret } = await db.from("purchase_returns").select("*").eq("id", id).maybeSingle();
+    if (!ret) return fail("Purchase return not found.");
+    if (ret.status !== "draft") return fail("Only a draft purchase return can be edited in place — edit a posted return to create a corrected entry instead.");
+    if (!input.reason?.trim()) return fail("A reason is required for a purchase return.");
+    if (!input.items?.length) return fail("At least one return line is required.");
+    const { data: purchase } = await db.from("purchases").select("*").eq("id", ret.purchase_id).single();
+    if (!purchase || purchase.status !== "posted") return fail("The original purchase is no longer posted, so this return cannot be edited.");
+    const checked = await validateReturnLines(db, purchase, input.items, id);
+    if (!checked.ok) return fail(checked.error);
+    const total = checked.lines.reduce((s, l) => roundMoney(s + l.line_total), 0);
+    const { data, error: uError } = await db.from("purchase_returns").update({
+      reason: input.reason.trim(), total_amount: total,
+      ...(input.date ? { date: input.date } : {}),
+    }).eq("id", id).eq("status", "draft").select().single();
+    if (uError) return fail(uError.message);
+    const { error: delError } = await db.from("purchase_return_items").delete().eq("return_id", id);
+    if (delError) return fail(delError.message);
+    const { error: lError } = await db.from("purchase_return_items")
+      .insert(checked.lines.map((l) => ({ ...l, return_id: id })));
+    if (lError) return fail(lError.message);
+    await logAudit(db, {
+      action: "update", entityType: "purchase_returns", entityId: id,
+      voucherNo: ret.return_no, after: { total_amount: total, status: "draft" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidatePath("/purchases");
+    return { success: true, data };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/**
+ * Deletes a POSTED purchase return by reversing it: stock/bardana come
+ * back in, the vendor credit is unwound, and the purchase balance is
+ * recomputed (total − paid − posted returns). The return row stays
+ * visible as "reversed" for audit.
+ */
+export async function reversePurchaseReturn(id: string, reason: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  if (!reason?.trim()) return fail("A reason is mandatory to delete a posted purchase return.");
+  try {
+    const { data: ret } = await db.from("purchase_returns").select("*").eq("id", id).maybeSingle();
+    if (!ret) return fail("Purchase return not found.");
+    if (ret.status !== "posted") return fail("Only a posted purchase return can be reversed — delete a draft return instead.");
+    const { data: purchase } = await db.from("purchases").select("*").eq("id", ret.purchase_id).single();
+    if (!purchase) return fail("Original purchase not found.");
+    const { data: lines } = await db.from("purchase_return_items").select("*").eq("return_id", id);
+    if (purchase.receipt_status === "received") {
+      for (let lineIdx = 0; lineIdx < (lines ?? []).length; lineIdx++) {
+        const line = (lines ?? [])[lineIdx];
+        const { data: orig } = await db.from("purchase_items").select("*").eq("id", line.purchase_item_id).maybeSingle();
+        if (!orig) return fail(`Return line ${line.purchase_item_id} no longer matches a line of purchase ${purchase.purchase_no}; the return cannot be reversed.`);
+        if (orig.item_type === "seed" && purchase.godown_id) {
+          await stockEntry(db, {
+            date: new Date().toISOString(), voucherType: "purchase_return_reversal",
+            voucherId: ret.id, voucherNo: `${ret.return_no}-R`, godownId: purchase.godown_id,
+            productId: orig.product_id, partyId: purchase.vendor_id,
+            inwardQty: Number(line.quantity) || 0, outwardQty: 0,
+            notes: `Return reversal: ${reason.trim()}`, userId: gate.actor.userId, lineNo: lineIdx,
+          });
+        } else if (orig.item_type === "packaging") {
+          await bardanaEntry(db, {
+            date: new Date().toISOString(), voucherType: "purchase_return_reversal",
+            voucherId: ret.id, voucherNo: `${ret.return_no}-R`,
+            packagingTypeId: orig.packaging_type_id, godownId: purchase.godown_id,
+            inQty: Math.round(Number(line.quantity) || 0), outQty: 0,
+            notes: `Return reversal: ${reason.trim()}`, userId: gate.actor.userId, lineNo: lineIdx,
+          });
+        }
+      }
+    }
+    await partyEntry(db, {
+      partyId: purchase.vendor_id, date: new Date().toISOString(), entryType: "reversal",
+      voucherType: "purchase_return", voucherId: ret.id, voucherNo: `${ret.return_no}-R`,
+      delta: -roundMoney(Number(ret.total_amount) || 0),
+      notes: `Purchase return reversal: ${reason.trim()}`, userId: gate.actor.userId,
+    });
+    const { data: updated, error: uError } = await db.from("purchase_returns")
+      .update({ status: "reversed" }).eq("id", id).eq("status", "posted").select().single();
+    if (uError || !updated) {
+      const replayed = await replayIfFlipped(db, "purchase_returns", id, "reversed");
+      if (replayed) return { success: true, data: replayed };
+      return fail("Purchase return could not be reversed (concurrent change?).");
+    }
+    const { data: postedReturns } = await db.from("purchase_returns")
+      .select("total_amount").eq("purchase_id", purchase.id).eq("status", "posted");
+    const returnsTotal = (postedReturns ?? []).reduce((s, r) => roundMoney(s + (Number(r.total_amount) || 0)), 0);
+    await db.from("purchases").update({
+      balance_amount: roundMoney(Number(purchase.total_amount) - Number(purchase.paid_amount) - returnsTotal),
+    }).eq("id", purchase.id);
+    await logAudit(db, {
+      action: "reverse", entityType: "purchase_returns", entityId: id,
+      voucherNo: ret.return_no, before: { status: "posted" }, after: { status: "reversed" },
+      reason: reason.trim(), userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidatePath("/purchases");
+    return { success: true, data: updated };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/**
+ * Edit a POSTED purchase return: original reversed, corrected return
+ * created + posted against the same purchase. Corrected lines are
+ * validated excluding the original return, so raising the quantity up
+ * to the purchased quantity works.
+ */
+export async function editPostedPurchaseReturn(
+  id: string,
+  input: {
+    returnReason: string;
+    items: { purchaseItemId: string; quantity: number; unitPrice: number }[];
+    reason: string;
+    clientToken?: string;
+  },
+): Promise<ActionResult> {
+  if (!input.reason?.trim()) return fail("A reason is mandatory to edit a posted purchase return.");
+  if (!input.returnReason?.trim()) return fail("A reason is required for a purchase return.");
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: original } = await db.from("purchase_returns").select("*").eq("id", id).maybeSingle();
+  if (!original) return fail("Purchase return not found.");
+  if (input.clientToken) {
+    const existing = await byToken(db, "purchase_returns", input.clientToken);
+    if (existing && existing.id !== id && original.status === "reversed" && existing.status === "posted") {
+      return { success: true, data: { corrected: existing, original, replayed: true } };
+    }
+  }
+  if (original.status !== "posted") return fail("Only a posted purchase return is edited this way — a draft edits in place.");
+  const { data: purchase } = await db.from("purchases").select("*").eq("id", original.purchase_id).single();
+  if (!purchase || purchase.status !== "posted") return fail("The original purchase is no longer posted, so this return cannot be edited.");
+  const checked = await validateReturnLines(db, purchase, input.items, id);
+  if (!checked.ok) return fail(checked.error);
+  const { data: origLines } = await db.from("purchase_return_items").select("*").eq("return_id", id);
+  const reversed = await reversePurchaseReturn(id, `Edit correction: ${input.reason.trim()}`);
+  if (!reversed.success) return fail(reversed.error ?? "Could not reverse the original return; nothing was changed.");
+  const created = await createPurchaseReturn({
+    purchaseId: original.purchase_id, reason: input.returnReason.trim(),
+    clientToken: input.clientToken, items: input.items,
+  });
+  const correctedId = (created.data as { id?: string } | undefined)?.id;
+  const posted = created.success && correctedId ? await postPurchaseReturn(correctedId) : created;
+  if (!posted.success) {
+    if (correctedId) await deletePurchaseReturnDraft(correctedId);
+    const restore = await createPurchaseReturn({
+      purchaseId: original.purchase_id, reason: original.reason,
+      clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+      items: (origLines ?? []).map((l: Record<string, unknown>) => ({
+        purchaseItemId: l.purchase_item_id as string,
+        quantity: Number(l.quantity) || 0, unitPrice: Number(l.unit_price) || 0,
+      })),
+    });
+    const restoreId = (restore.data as { id?: string } | undefined)?.id;
+    const restored = restore.success && restoreId ? await postPurchaseReturn(restoreId) : restore;
+    return fail(
+      `Corrected return could not be posted (${posted.error ?? "unknown error"}). ` +
+      (restored.success
+        ? `The original return was restored as ${(restored.data as { return_no?: string })?.return_no ?? "a new return"}.`
+        : `Restoring the original return also failed (${restored.error ?? "unknown error"}) — check Purchases before re-entering.`),
+    );
+  }
+  await logAudit(db, {
+    action: "update", entityType: "purchase_returns",
+    entityId: (posted.data as { id?: string })?.id ?? id,
+    voucherNo: (posted.data as { return_no?: string })?.return_no,
+    before: { return_no: original.return_no, total_amount: original.total_amount },
+    after: { total_amount: (posted.data as { total_amount?: number })?.total_amount },
+    reason: input.reason.trim(), userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  revalidatePath("/purchases");
+  return { success: true, data: { corrected: posted.data, original: reversed.data } };
+}
+
+/** One invoice with its lines (for the Edit dialog; lists stay header-only). */
+export async function getInvoice(id: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireSignedIn(db);
+  if (!gate.ok) return fail(gate.error);
+  const { data, error: qError } = await db.from("customer_invoices")
+    .select("*, invoice_lines(*)").eq("id", id).maybeSingle();
+  if (qError) return fail(qError.message);
+  if (!data) return fail("Invoice not found.");
+  return { success: true, data };
+}
+
+/**
+ * Edit a POSTED invoice: corrected invoice created + posted, original
+ * reversed with reason. Blocked while receipts are allocated to it
+ * (reverse those receipts first — same guard as reverseInvoice).
+ */
+export async function editPostedInvoice(
+  id: string,
+  input: { customerId: string; lines: InvoiceLineInput[]; notes?: string; reason: string; clientToken?: string },
+): Promise<ActionResult> {
+  if (!input.reason?.trim()) return fail("A reason is mandatory to edit a posted invoice.");
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: original } = await db.from("customer_invoices").select("*").eq("id", id).maybeSingle();
+  if (!original) return fail("Invoice not found.");
+  if (input.clientToken) {
+    const existing = await byToken(db, "customer_invoices", input.clientToken);
+    if (existing && existing.id !== id && original.status === "reversed" && existing.status === "posted") {
+      return { success: true, data: { corrected: existing, original, replayed: true } };
+    }
+  }
+  if (original.status !== "posted") return fail("Only a posted invoice is edited this way — a draft edits in place.");
+  if (Number(original.paid_amount) > 0) {
+    return fail("Invoice has receipts allocated; reverse the receipts first (Billing receipts list), then edit the invoice.");
+  }
+  const created = await createInvoice({
+    customerId: input.customerId, sourceType: "manual", date: original.date,
+    notes: input.notes, clientToken: input.clientToken, lines: input.lines,
+  });
+  if (!created.success || !(created.data as { id?: string })?.id) {
+    return fail(created.error ?? "Could not create the corrected invoice; the original is unchanged.");
+  }
+  const correctedId = (created.data as { id: string }).id;
+  const reversed = await reverseInvoice(id, `Edit correction: ${input.reason.trim()}`);
+  if (!reversed.success) {
+    await deleteInvoiceDraft(correctedId);
+    return fail(reversed.error ?? "Could not reverse the original invoice; nothing was changed.");
+  }
+  const posted = await postInvoice(correctedId, { reason: `Correction of ${original.invoice_no}: ${input.reason.trim()}` });
+  if (!posted.success) {
+    const { data: origLines } = await db.from("invoice_lines").select("*").eq("invoice_id", id);
+    const restore = await createInvoice({
+      customerId: original.customer_id, sourceType: "manual", date: original.date,
+      notes: original.notes ?? undefined,
+      clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+      lines: (origLines ?? []).map((l: Record<string, unknown>) => ({
+        description: l.description as string, productId: (l.product_id as string | null) ?? null,
+        quantity: Number(l.quantity) || 0, unitPrice: Number(l.unit_price) || 0,
+      })),
+    });
+    const restoreId = (restore.data as { id?: string } | undefined)?.id;
+    const restored = restoreId ? await postInvoice(restoreId) : restore;
+    return fail(
+      `Corrected invoice could not be posted (${posted.error ?? "unknown error"}). ` +
+      (restored.success
+        ? `The original was restored as ${(restored.data as { invoice_no?: string })?.invoice_no ?? "a new invoice"}.`
+        : `Restoring the original also failed (${restored.error ?? "unknown error"}) — check Billing before re-entering.`),
+    );
+  }
+  await logAudit(db, {
+    action: "update", entityType: "customer_invoices", entityId: correctedId,
+    voucherNo: (posted.data as { invoice_no?: string })?.invoice_no,
+    before: { invoice_no: original.invoice_no, total_amount: original.total_amount },
+    after: { total_amount: (posted.data as { total_amount?: number })?.total_amount },
+    reason: input.reason.trim(), userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  revalidatePath("/billing");
+  return { success: true, data: { corrected: posted.data, original: reversed.data } };
+}
+
+/** Edits a DRAFT receipt in place (header + allocations). */
+export async function updateReceiptDraft(
+  id: string,
+  input: {
+    customerId: string;
+    cashAccountId?: string | null;
+    account: "cash" | "bank" | "online";
+    paymentMethod?: string;
+    amount: number;
+    referenceNo?: string;
+    purpose?: string;
+    receivedBy?: string;
+    notes?: string;
+    date?: string;
+    allocations: { invoiceId: string; amount: number }[];
+  },
+): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    const { data: receipt } = await db.from("customer_receipts").select("id, receipt_no, status").eq("id", id).maybeSingle();
+    if (!receipt) return fail("Receipt not found.");
+    if (receipt.status !== "draft") return fail("Only a draft receipt can be edited in place — edit a posted receipt to create a corrected entry instead.");
+    const amount = pos(input.amount, "amount");
+    if (amount === null) return fail("Receipt amount must be > 0.");
+    const cashCheck = await validateCashAccount(db, input.cashAccountId, input.account);
+    if (!cashCheck.ok) return fail(cashCheck.error);
+    let allocated = 0;
+    const allocRows = [];
+    for (const a of input.allocations ?? []) {
+      const amt = pos(a.amount, "allocation amount");
+      if (amt === null) return fail("Each allocation amount must be > 0.");
+      allocated = roundMoney(allocated + amt);
+      allocRows.push({ invoice_id: a.invoiceId, amount: amt });
+    }
+    if (allocated > amount) return fail(`Allocations (${allocated}) exceed the receipt amount (${amount}).`);
+    const { data, error: uError } = await db.from("customer_receipts").update({
+      customer_id: input.customerId, cash_account_id: input.cashAccountId ?? null,
+      account: input.account, payment_method: input.paymentMethod ?? "cash",
+      amount, unapplied_amount: roundMoney(amount - allocated),
+      reference_no: input.referenceNo ?? null, notes: input.notes ?? null,
+      purpose: input.purpose?.trim() || null, received_by: input.receivedBy?.trim() || null,
+      ...(input.date ? { date: input.date } : {}),
+    }).eq("id", id).eq("status", "draft").select().single();
+    if (uError) return fail(uError.message);
+    const { error: delError } = await db.from("invoice_allocations").delete().eq("receipt_id", id);
+    if (delError) return fail(delError.message);
+    if (allocRows.length) {
+      const { error: aError } = await db.from("invoice_allocations")
+        .insert(allocRows.map((r) => ({ ...r, receipt_id: id })));
+      if (aError) return fail(aError.message);
+    }
+    await logAudit(db, {
+      action: "update", entityType: "customer_receipts", entityId: id,
+      voucherNo: receipt.receipt_no, after: { amount, status: "draft" },
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidatePath("/billing");
+    return { success: true, data };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/**
+ * Edit a POSTED receipt: corrected receipt created + posted, original
+ * reversed with reason. The customer stays the original's (allocations
+ * belong to that customer's invoices); allocations are preserved and
+ * trimmed from the last one if the corrected amount is smaller, the
+ * remainder staying an unapplied advance.
+ */
+export async function editPostedReceipt(
+  id: string,
+  input: {
+    amount: number;
+    cashAccountId?: string | null;
+    account: "cash" | "bank" | "online";
+    referenceNo?: string;
+    purpose?: string;
+    notes?: string;
+    reason: string;
+    clientToken?: string;
+  },
+): Promise<ActionResult> {
+  if (!input.reason?.trim()) return fail("A reason is mandatory to edit a posted receipt.");
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: original } = await db.from("customer_receipts").select("*").eq("id", id).maybeSingle();
+  if (!original) return fail("Receipt not found.");
+  if (input.clientToken) {
+    const existing = await byToken(db, "customer_receipts", input.clientToken);
+    if (existing && existing.id !== id && original.status === "reversed" && existing.status === "posted") {
+      return { success: true, data: { corrected: existing, original, replayed: true } };
+    }
+  }
+  if (original.status !== "posted") return fail("Only a posted receipt is edited this way — a draft edits in place.");
+  const amount = pos(input.amount, "amount");
+  if (amount === null) return fail("Receipt amount must be > 0.");
+  const cashCheck = await validateCashAccount(db, input.cashAccountId, input.account);
+  if (!cashCheck.ok) return fail(cashCheck.error);
+  const { data: origAllocs } = await db.from("invoice_allocations").select("*").eq("receipt_id", id);
+  const allocations = trimAllocations(
+    (origAllocs ?? []).map((a: Record<string, unknown>) => ({
+      invoiceId: a.invoice_id as string, amount: Number(a.amount) || 0,
+    })),
+    amount,
+  );
+  // Pre-validate posting: after the original is reversed each invoice
+  // balance grows back by the original allocation, so the corrected
+  // allocation must fit balance + original allocation.
+  for (const a of allocations) {
+    const { data: inv } = await db.from("customer_invoices").select("*").eq("id", a.invoiceId).maybeSingle();
+    if (!inv || inv.status !== "posted") return fail("An allocation target invoice is no longer posted; the receipt cannot be edited until that is resolved.");
+    const origAlloc = (origAllocs ?? [])
+      .filter((o: Record<string, unknown>) => o.invoice_id === a.invoiceId)
+      .reduce((s, o: Record<string, unknown>) => roundMoney(s + (Number(o.amount) || 0)), 0);
+    if (a.amount > roundMoney(Number(inv.balance_amount) + origAlloc)) {
+      return fail(`Allocation of ${a.amount} exceeds invoice ${inv.invoice_no} balance after reversing the original receipt.`);
+    }
+  }
+  const created = await createReceipt({
+    customerId: original.customer_id, cashAccountId: input.cashAccountId ?? null,
+    account: input.account, paymentMethod: original.payment_method, amount,
+    referenceNo: input.referenceNo, purpose: input.purpose,
+    receivedBy: original.received_by ?? undefined, notes: input.notes,
+    date: original.date, clientToken: input.clientToken, allocations,
+  });
+  if (!created.success || !(created.data as { id?: string })?.id) {
+    return fail(created.error ?? "Could not create the corrected receipt; the original is unchanged.");
+  }
+  const correctedId = (created.data as { id: string }).id;
+  const reversed = await reverseReceipt(id, `Edit correction: ${input.reason.trim()}`);
+  if (!reversed.success) {
+    await deleteReceiptDraft(correctedId);
+    return fail(reversed.error ?? "Could not reverse the original receipt; nothing was changed.");
+  }
+  const posted = await postReceipt(correctedId, { reason: `Correction of ${original.receipt_no}: ${input.reason.trim()}` });
+  if (!posted.success) {
+    const restore = await createReceipt({
+      customerId: original.customer_id, cashAccountId: original.cash_account_id,
+      account: original.account, paymentMethod: original.payment_method,
+      amount: Number(original.amount) || 0, referenceNo: original.reference_no ?? undefined,
+      purpose: original.purpose ?? undefined, receivedBy: original.received_by ?? undefined,
+      notes: original.notes ?? undefined, date: original.date,
+      clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+      allocations: (origAllocs ?? []).map((a: Record<string, unknown>) => ({
+        invoiceId: a.invoice_id as string, amount: Number(a.amount) || 0,
+      })),
+    });
+    const restoreId = (restore.data as { id?: string } | undefined)?.id;
+    const restored = restoreId ? await postReceipt(restoreId) : restore;
+    return fail(
+      `Corrected receipt could not be posted (${posted.error ?? "unknown error"}). ` +
+      (restored.success
+        ? `The original was restored as ${(restored.data as { receipt_no?: string })?.receipt_no ?? "a new receipt"}.`
+        : `Restoring the original also failed (${restored.error ?? "unknown error"}) — check Billing before re-entering.`),
+    );
+  }
+  await logAudit(db, {
+    action: "update", entityType: "customer_receipts", entityId: correctedId,
+    voucherNo: (posted.data as { receipt_no?: string })?.receipt_no,
+    before: { receipt_no: original.receipt_no, amount: original.amount },
+    after: { amount }, reason: input.reason.trim(),
+    userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  revalidatePath("/billing");
+  return { success: true, data: { corrected: posted.data, original: reversed.data } };
+}
+
+/**
+ * Edit a POSTED vendor payment: original reversed, corrected payment
+ * posted with the same allocations (trimmed from the last if the
+ * corrected amount is smaller). The vendor stays the original's —
+ * allocations settle that vendor's purchases/expenses.
+ */
+export async function editPostedVendorPayment(
+  id: string,
+  input: {
+    amount: number;
+    cashAccountId?: string | null;
+    account: "cash" | "bank" | "online";
+    referenceNo?: string;
+    notes?: string;
+    reason: string;
+    clientToken?: string;
+  },
+): Promise<ActionResult> {
+  if (!input.reason?.trim()) return fail("A reason is mandatory to edit a posted vendor payment.");
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: original } = await db.from("vendor_payments").select("*").eq("id", id).maybeSingle();
+  if (!original) return fail("Vendor payment not found.");
+  if (input.clientToken) {
+    const existing = await byToken(db, "vendor_payments", input.clientToken);
+    if (existing && existing.id !== id && original.status === "reversed" && existing.status === "posted") {
+      return { success: true, data: { corrected: existing, original, replayed: true } };
+    }
+  }
+  if (original.status !== "posted") return fail("Only a posted vendor payment can be edited.");
+  const amount = pos(input.amount, "amount");
+  if (amount === null) return fail("Payment amount must be > 0.");
+  const cashCheck = await validateCashAccount(db, input.cashAccountId, input.account);
+  if (!cashCheck.ok) return fail(cashCheck.error);
+  const { data: origAllocs } = await db.from("payment_allocations").select("*").eq("payment_id", id);
+  const allocations = trimAllocations(
+    (origAllocs ?? []).map((a: Record<string, unknown>) => ({
+      targetType: a.target_type as "purchase" | "expense" | "payroll",
+      targetId: a.target_id as string, amount: Number(a.amount) || 0,
+    })),
+    amount,
+  );
+  // Pre-validate targets against balance + original allocation (the
+  // reversal frees the original allocation before the correction posts).
+  for (const a of allocations) {
+    const origAlloc = (origAllocs ?? [])
+      .filter((o: Record<string, unknown>) => o.target_type === a.targetType && o.target_id === a.targetId)
+      .reduce((s, o: Record<string, unknown>) => roundMoney(s + (Number(o.amount) || 0)), 0);
+    if (a.targetType === "purchase") {
+      const { data: pur } = await db.from("purchases").select("*").eq("id", a.targetId).maybeSingle();
+      if (!pur || pur.status !== "posted") return fail("An allocation target purchase is no longer posted; the payment cannot be edited until that is resolved.");
+      if (a.amount > roundMoney(Number(pur.balance_amount) + origAlloc)) {
+        return fail(`Allocation exceeds purchase ${pur.purchase_no} balance after reversing the original payment.`);
+      }
+    } else if (a.targetType === "expense") {
+      const { data: exp } = await db.from("expenses").select("*").eq("id", a.targetId).maybeSingle();
+      if (!exp || exp.status !== "posted" || exp.settlement !== "credit") return fail("An allocation target expense is no longer a posted credit expense; the payment cannot be edited until that is resolved.");
+      if (a.amount > roundMoney(Number(exp.balance_amount) + origAlloc)) {
+        return fail(`Allocation exceeds expense ${exp.expense_no} balance after reversing the original payment.`);
+      }
+    } else {
+      const { data: pr } = await db.from("payroll_periods").select("*").eq("id", a.targetId).maybeSingle();
+      if (!pr || !["approved", "partially_paid", "paid"].includes(pr.status)) return fail("An allocation target payroll period is not payable; the payment cannot be edited until that is resolved.");
+      if (a.amount > roundMoney(Number(pr.balance_amount) + origAlloc)) {
+        return fail("Allocation exceeds payroll balance after reversing the original payment.");
+      }
+    }
+  }
+  const reversed = await reverseVendorPayment(id, `Edit correction: ${input.reason.trim()}`);
+  if (!reversed.success) return fail(reversed.error ?? "Could not reverse the original payment; nothing was changed.");
+  const corrected = await allocatePayment({
+    vendorId: original.vendor_id, cashAccountId: input.cashAccountId ?? null,
+    account: input.account, paymentMethod: original.payment_method, amount,
+    settlementKind: original.settlement_kind, referenceNo: input.referenceNo,
+    notes: input.notes, date: original.date, clientToken: input.clientToken, allocations,
+  });
+  if (!corrected.success) {
+    const restored = await allocatePayment({
+      vendorId: original.vendor_id, cashAccountId: original.cash_account_id,
+      account: original.account, paymentMethod: original.payment_method,
+      amount: Number(original.amount) || 0, settlementKind: original.settlement_kind,
+      referenceNo: original.reference_no ?? undefined, notes: original.notes ?? undefined,
+      date: original.date,
+      clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+      allocations: (origAllocs ?? []).map((a: Record<string, unknown>) => ({
+        targetType: a.target_type as "purchase" | "expense" | "payroll",
+        targetId: a.target_id as string, amount: Number(a.amount) || 0,
+      })),
+    });
+    return fail(
+      `Corrected payment could not be posted (${corrected.error ?? "unknown error"}). ` +
+      (restored.success
+        ? `The original was restored as ${(restored.data as { payment_no?: string })?.payment_no ?? "a new payment"}.`
+        : `Restoring the original also failed (${restored.error ?? "unknown error"}) — check Purchases before re-entering.`),
+    );
+  }
+  await logAudit(db, {
+    action: "update", entityType: "vendor_payments",
+    entityId: (corrected.data as { id?: string })?.id ?? id,
+    voucherNo: (corrected.data as { payment_no?: string })?.payment_no,
+    before: { payment_no: original.payment_no, amount: original.amount },
+    after: { amount }, reason: input.reason.trim(),
+    userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  revalidatePath("/purchases");
+  revalidatePath("/daybook");
+  return { success: true, data: { corrected: corrected.data, original: reversed.data } };
+}
+
+/**
+ * Edit a POSTED expense: corrected expense created + posted, original
+ * reversed with reason. A daily-wage link on the original is carried
+ * to the corrected expense (the reversal removes the original wage
+ * record; the corrected draft creates its own).
+ */
+export async function editPostedExpense(
+  id: string,
+  input: {
+    categoryName: string;
+    categoryId?: string | null;
+    payee: string;
+    vendorId?: string | null;
+    amount: number;
+    settlement?: "paid" | "credit";
+    cashAccountId?: string | null;
+    paymentMethod?: "cash" | "bank";
+    location?: string;
+    description?: string;
+    date?: string;
+    reason: string;
+    clientToken?: string;
+  },
+): Promise<ActionResult> {
+  if (!input.reason?.trim()) return fail("A reason is mandatory to edit a posted expense.");
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: original } = await db.from("expenses").select("*").eq("id", id).maybeSingle();
+  if (!original) return fail("Expense not found.");
+  if (input.clientToken) {
+    const existing = await byToken(db, "expenses", input.clientToken);
+    if (existing && existing.id !== id && original.status === "reversed" && existing.status === "posted") {
+      return { success: true, data: { corrected: existing, original, replayed: true } };
+    }
+  }
+  if (original.status !== "posted") return fail("Only a posted expense is edited this way — a draft edits in place.");
+  if (original.settlement === "credit" && Number(original.paid_amount) > 0) {
+    return fail("Credit expense has payments allocated; reverse the payments first (Vendor payments list), then edit the expense.");
+  }
+  const wage = await findWageAdvance(db, id);
+  const wageEmployeeId = wage && wage.status !== "reversed" ? (wage.employee_id as string) : null;
+  const created = await createExpense({
+    categoryName: input.categoryName, categoryId: input.categoryId ?? null,
+    payee: input.payee, vendorId: input.vendorId ?? null, amount: input.amount,
+    settlement: input.settlement ?? original.settlement,
+    cashAccountId: input.cashAccountId ?? null,
+    paymentMethod: input.paymentMethod ?? original.payment_method,
+    location: input.location, description: input.description,
+    date: input.date ?? String(original.date).slice(0, 10),
+    clientToken: input.clientToken, wageEmployeeId,
+  });
+  if (!created.success || !(created.data as { id?: string })?.id) {
+    return fail(created.error ?? "Could not create the corrected expense; the original is unchanged.");
+  }
+  const correctedId = (created.data as { id: string }).id;
+  const reversed = await reverseExpense(id, `Edit correction: ${input.reason.trim()}`);
+  if (!reversed.success) {
+    await deleteExpenseDraft(correctedId);
+    return fail(reversed.error ?? "Could not reverse the original expense; nothing was changed.");
+  }
+  const posted = await postExpense(correctedId, { reason: `Correction of ${original.expense_no}: ${input.reason.trim()}` });
+  if (!posted.success) {
+    const restore = await createExpense({
+      categoryName: original.category_name, categoryId: original.category_id ?? null,
+      payee: original.payee, vendorId: original.vendor_id ?? null,
+      amount: Number(original.amount) || 0, settlement: original.settlement,
+      cashAccountId: original.cash_account_id ?? null, paymentMethod: original.payment_method,
+      location: original.location ?? undefined, description: original.description ?? undefined,
+      date: String(original.date).slice(0, 10),
+      clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+      wageEmployeeId,
+    });
+    const restoreId = (restore.data as { id?: string } | undefined)?.id;
+    const restored = restoreId ? await postExpense(restoreId) : restore;
+    return fail(
+      `Corrected expense could not be posted (${posted.error ?? "unknown error"}). ` +
+      (restored.success
+        ? `The original was restored as ${(restored.data as { expense_no?: string })?.expense_no ?? "a new expense"}.`
+        : `Restoring the original also failed (${restored.error ?? "unknown error"}) — check Daybook before re-entering.`),
+    );
+  }
+  await logAudit(db, {
+    action: "update", entityType: "expenses", entityId: correctedId,
+    voucherNo: (posted.data as { expense_no?: string })?.expense_no,
+    before: { expense_no: original.expense_no, amount: original.amount },
+    after: { amount: input.amount }, reason: input.reason.trim(),
+    userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  revalidatePath("/daybook");
+  return { success: true, data: { corrected: posted.data, original: reversed.data } };
+}
+
+/**
+ * Edit a cash transfer: original reversed, corrected transfer posted.
+ * Both account balances are restored by the reversal and re-moved by
+ * the correction.
+ */
+export async function editPostedTransfer(
+  id: string,
+  input: {
+    fromAccountId: string;
+    toAccountId: string;
+    amount: number;
+    referenceNo?: string;
+    notes?: string;
+    reason: string;
+    clientToken?: string;
+  },
+): Promise<ActionResult> {
+  if (!input.reason?.trim()) return fail("A reason is mandatory to edit a cash transfer.");
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const { data: original } = await db.from("cash_transfers").select("*").eq("id", id).maybeSingle();
+  if (!original) return fail("Transfer not found.");
+  if (input.clientToken) {
+    const existing = await byToken(db, "cash_transfers", input.clientToken);
+    if (existing && existing.id !== id) {
+      const { data: reversal } = await db.from("cash_ledger").select("id")
+        .eq("voucher_type", "transfer_reversal").eq("voucher_id", id).limit(1);
+      if ((reversal ?? []).length > 0) {
+        return { success: true, data: { corrected: existing, original, replayed: true } };
+      }
+    }
+  }
+  if (input.fromAccountId === input.toAccountId) return fail("Transfer accounts must differ.");
+  const amount = pos(input.amount, "amount");
+  if (amount === null) return fail("Transfer amount must be > 0.");
+  const { data: from } = await db.from("cash_accounts").select("*").eq("id", input.fromAccountId).maybeSingle();
+  const { data: to } = await db.from("cash_accounts").select("*").eq("id", input.toAccountId).maybeSingle();
+  if (!from || !to) return fail("Both transfer accounts must exist.");
+  if (from.is_active === false || to.is_active === false) {
+    return fail("Transfers cannot use an inactive cash account; reactivate it on the Masters page first.");
+  }
+  const reversed = await reverseCashTransfer(id, `Edit correction: ${input.reason.trim()}`);
+  if (!reversed.success) return fail(reversed.error ?? "Could not reverse the original transfer; nothing was changed.");
+  const corrected = await postTransfer({
+    fromAccountId: input.fromAccountId, toAccountId: input.toAccountId, amount,
+    date: original.date, referenceNo: input.referenceNo, notes: input.notes,
+    clientToken: input.clientToken,
+  });
+  if (!corrected.success) {
+    const restored = await postTransfer({
+      fromAccountId: original.from_account_id, toAccountId: original.to_account_id,
+      amount: Number(original.amount) || 0, date: original.date,
+      referenceNo: original.reference_no ?? undefined, notes: original.notes ?? undefined,
+      clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+    });
+    return fail(
+      `Corrected transfer could not be posted (${corrected.error ?? "unknown error"}). ` +
+      (restored.success
+        ? `The original was restored as ${(restored.data as { transfer_no?: string })?.transfer_no ?? "a new transfer"}.`
+        : `Restoring the original also failed (${restored.error ?? "unknown error"}) — check Daybook before re-entering.`),
+    );
+  }
+  await logAudit(db, {
+    action: "update", entityType: "cash_transfers",
+    entityId: (corrected.data as { id?: string })?.id ?? id,
+    voucherNo: (corrected.data as { transfer_no?: string })?.transfer_no,
+    before: { transfer_no: original.transfer_no, amount: original.amount },
+    after: { amount }, reason: input.reason.trim(),
+    userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  revalidatePath("/daybook");
+  return { success: true, data: { corrected: corrected.data, original: reversed.data } };
+}
+
+/**
+ * Party adjustments list (newest first), each with a `reversed` flag.
+ * Adjustments live only as party_ledger rows (voucher ADJ-…); the
+ * reversal row is voucher_type 'adjustment_reversal', voucher ADJ-…-R.
+ */
+export async function listPartyAdjustments(partyId?: string): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireSensitiveRead(db);
+  if ("error" in gate) return fail(gate.error);
+  try {
+    let q = db.from("party_ledger").select("*")
+      .eq("voucher_type", "adjustment").order("date", { ascending: false });
+    if (partyId) q = q.eq("party_id", partyId);
+    const { data, error: qError } = await q;
+    if (qError) return fail(qError.message);
+    const rows = (data ?? []) as Record<string, unknown>[];
+    const { data: reversals } = await db.from("party_ledger").select("voucher_no")
+      .eq("voucher_type", "adjustment_reversal");
+    const reversedNos = new Set(((reversals ?? []) as { voucher_no: string }[])
+      .map((r) => r.voucher_no.replace(/-R$/, "")));
+    const partyIds = [...new Set(rows.map((r) => r.party_id as string))];
+    const { data: parties } = partyIds.length
+      ? await db.from("parties").select("id, name, code").in("id", partyIds)
+      : { data: [] as { id: string; name: string; code: string }[] };
+    const partyById = new Map(((parties ?? []) as { id: string; name: string; code: string }[])
+      .map((p) => [p.id, p]));
+    return {
+      success: true,
+      data: rows.map((r) => ({
+        ...r,
+        amount: roundMoney(Math.abs((Number(r.debit) || 0) - (Number(r.credit) || 0))),
+        direction: Number(r.debit) > 0 ? "debit" : "credit",
+        party_name: partyById.get(r.party_id as string)?.name ?? r.party_id,
+        party_code: partyById.get(r.party_id as string)?.code ?? "",
+        reversed: reversedNos.has(r.voucher_no as string),
+      })),
+    };
+  } catch (err) {
+    return fail(errMsg(err));
+  }
+}
+
+/**
+ * Edit a party adjustment: original reversed, corrected adjustment
+ * posted (new ADJ voucher). The party stays the original's.
+ */
+export async function editPartyAdjustment(input: {
+  partyId: string;
+  voucherNo: string;
+  amount: number;
+  direction: "debit" | "credit";
+  date?: string;
+  reason: string;
+  clientToken?: string;
+}): Promise<ActionResult> {
+  if (!input.reason?.trim()) return fail("A reason is mandatory to edit a party adjustment.");
+  const { db, error } = await getDb();
+  if (!db) return fail(error);
+  const gate = await requireWrite(db);
+  if ("error" in gate) return fail(gate.error);
+  const replay = await checkFinanceIdempotency(db, "party_adjustment:edit", input.clientToken);
+  if (replay) return replay;
+  const { data: original } = await db.from("party_ledger").select("*")
+    .eq("party_id", input.partyId).eq("voucher_type", "adjustment")
+    .eq("voucher_no", input.voucherNo).maybeSingle();
+  if (!original) return fail("Party adjustment not found.");
+  const originalAmount = roundMoney(Math.abs((Number(original.debit) || 0) - (Number(original.credit) || 0)));
+  const originalDirection = Number(original.debit) > 0 ? "debit" : "credit";
+  const reversed = await reversePartyAdjustment({
+    partyId: input.partyId, voucherNo: input.voucherNo,
+    reason: `Edit correction: ${input.reason.trim()}`,
+  });
+  if (!reversed.success) return fail(reversed.error ?? "Could not reverse the original adjustment; nothing was changed.");
+  const corrected = await createPartyAdjustment({
+    partyId: input.partyId, amount: input.amount, direction: input.direction,
+    reason: input.reason.trim(), date: input.date ?? String(original.date).slice(0, 10),
+    clientToken: input.clientToken ? `${input.clientToken}:corrected` : undefined,
+  });
+  if (!corrected.success) {
+    const restored = await createPartyAdjustment({
+      partyId: input.partyId, amount: originalAmount,
+      direction: originalDirection as "debit" | "credit",
+      reason: `Restore of ${input.voucherNo} after failed edit`,
+      date: String(original.date).slice(0, 10),
+      clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+    });
+    return fail(
+      `Corrected adjustment could not be posted (${corrected.error ?? "unknown error"}). ` +
+      (restored.success
+        ? `The original was restored as ${(restored.data as { voucherNo?: string })?.voucherNo ?? "a new adjustment"}.`
+        : `Restoring the original also failed (${restored.error ?? "unknown error"}) — check the party statement before re-entering.`),
+    );
+  }
+  const result = { corrected: corrected.data, original: { voucherNo: input.voucherNo, reversed: true } };
+  await storeFinanceIdempotency(
+    db, "party_adjustment:edit", input.clientToken, "party_adjustment",
+    String((corrected.data as { voucherNo?: string })?.voucherNo ?? input.voucherNo),
+    String((corrected.data as { voucherNo?: string })?.voucherNo ?? input.voucherNo),
+    result,
+  );
+  await logAudit(db, {
+    action: "update", entityType: "party_adjustments",
+    entityId: String((corrected.data as { voucherNo?: string })?.voucherNo ?? input.voucherNo),
+    voucherNo: (corrected.data as { voucherNo?: string })?.voucherNo,
+    before: { voucher_no: input.voucherNo, amount: originalAmount, direction: originalDirection },
+    after: { amount: input.amount, direction: input.direction },
+    reason: input.reason.trim(), userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  revalidatePath("/parties");
+  revalidatePath("/ledgers");
+  return { success: true, data: result };
+}
+
 /** Unified init data for /purchases page — replaces 6 client roundtrips with 1 */
 export async function getPurchasesInitData(filters: {
   page?: number;
@@ -3960,15 +5024,17 @@ export async function getPurchasesInitData(filters: {
   products: unknown[];
   returns: unknown[];
   cashAccounts: unknown[];
+  vendorPayments: unknown[];
 }>> {
   try {
-    const [pu, pa, g, pr, re, ca] = await Promise.all([
+    const [pu, pa, g, pr, re, ca, vp] = await Promise.all([
       listPurchases(filters),
       listParties(),
       listGodowns(),
       listProducts(),
       listPurchaseReturns(),
       listCashAccounts(),
+      listVendorPayments({ page: 1, pageSize: 50 }),
     ]);
     return ok({
       purchases: pu.data,
@@ -3977,6 +5043,7 @@ export async function getPurchasesInitData(filters: {
       products: (Array.isArray(pr.data) ? pr.data : []) as any[],
       returns: (Array.isArray(re.data) ? re.data : []) as any[],
       cashAccounts: (Array.isArray(ca.data) ? ca.data : []) as any[],
+      vendorPayments: (Array.isArray((vp.data as any)?.rows) ? (vp.data as any).rows : []) as any[],
     });
   } catch (e) {
     return fail(errMsg(e));

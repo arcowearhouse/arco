@@ -305,6 +305,10 @@ export async function createInwardDraft(input: {
   vehicleExpensePkr?: number;
   isCustomerOwned?: boolean;
   ownerPartyId?: string;
+  /** Duplicate guard: same token replays the created draft instead of
+   *  creating a second voucher (stored in idempotency_keys;
+   *  incoming_goods has no client_token column). */
+  clientToken?: string;
   items: InwardItemInput[];
 }): Promise<ActionResult> {
   try {
@@ -322,6 +326,8 @@ export async function createInwardDraft(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const tokenReplay = await checkIdempotency(supabase, "inward:create", input.clientToken);
+    if (tokenReplay) return tokenReplay;
     // Server-side is_active check: the UI already filters inactive
     // products, but a stale form or a direct call must never post one.
     const productIds = [...new Set(input.items.map((i) => i.productId))];
@@ -482,8 +488,10 @@ export async function createInwardDraft(input: {
       await supabase.from("incoming_goods").delete().eq("id", header.id);
       return fail(iError.message);
     }
+    const createdResult = { ...header, items: lines, biltyWarning, columnsWarning };
+    await storeIdempotency(supabase, "inward:create", input.clientToken, "inward", header.id, header.voucher_no, createdResult);
     revalidateInward();
-    return ok({ ...header, items: lines, biltyWarning, columnsWarning });
+    return ok(createdResult);
   } catch (e) {
     return fail(errMessage(e));
   }
@@ -868,6 +876,152 @@ export async function reverseInward(
       reason: reason.trim(),
       userId: gate.actor.userId,
       userEmail: gate.actor.email,
+    });
+    revalidateInward();
+    return ok(result);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+
+// ---------------- Edit/Delete completion ----------------
+//
+// A POSTED inward voucher is never edited in place: Edit creates a
+// corrected voucher, reverses the original with the mandatory reason
+// (stock taken back out, guarded so it cannot drive a pool negative),
+// and posts the correction (stock re-added). If posting the
+// correction fails, a clone of the original is re-created and posted
+// as compensation and the failure says so.
+
+async function storeIdempotency(
+  supabase: Db,
+  scope: string,
+  clientToken: string | undefined,
+  voucherType: string,
+  voucherId: string,
+  voucherNo: string,
+  result: unknown,
+): Promise<void> {
+  if (!clientToken) return;
+  await supabase.from("idempotency_keys").upsert(
+    { client_token: clientToken, scope, voucher_type: voucherType, voucher_id: voucherId, voucher_no: voucherNo, result },
+    { onConflict: "client_token,scope" },
+  );
+}
+
+export async function editPostedInward(
+  id: string,
+  input: {
+    partyId: string;
+    godownId: string;
+    date?: string;
+    biltyNo?: string;
+    vehicleNo?: string;
+    transportCompany?: string;
+    notes?: string;
+    receivedBy?: string;
+    byHand?: boolean;
+    vehicleExpensePkr?: number;
+    isCustomerOwned?: boolean;
+    ownerPartyId?: string;
+    /** Omit to preserve the original lines exactly (header-only edit). */
+    items?: InwardItemInput[];
+    reason: string;
+    clientToken?: string;
+  },
+): Promise<ActionResult> {
+  try {
+    if (!input.reason?.trim()) return fail("A reason is mandatory to edit a posted inward voucher");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "inward:edit-posted", input.clientToken);
+    if (replay) return replay;
+    const { data: original, error } = await supabase
+      .from("incoming_goods").select("*, incoming_goods_items(*)").eq("id", id).maybeSingle();
+    if (error) return fail(error.message);
+    if (!original) return fail("Inward voucher not found");
+    if (original.status !== "posted") {
+      return fail(`Only a posted inward voucher is edited this way (status: ${original.status}) — a draft edits in place.`);
+    }
+    const origItems = (original.incoming_goods_items ?? []) as Record<string, unknown>[];
+    const items: InwardItemInput[] = input.items?.length
+      ? input.items
+      : origItems.map((it) => ({
+          productId: it.product_id as string, bags: Number(it.bags_count) || 0,
+          grossWeightKg: Number(it.gross_weight_kg) || 0,
+          tareWeightKg: Number(it.tare_weight_kg) || 0,
+          ratePerUnit: Number(it.rate_per_unit) || 0,
+          lotNo: (it.lot_no as string | null) ?? undefined,
+        }));
+    const created = await createInwardDraft({
+      partyId: input.partyId, godownId: input.godownId,
+      date: input.date ?? original.date, biltyNo: input.biltyNo,
+      vehicleNo: input.vehicleNo, transportCompany: input.transportCompany,
+      notes: input.notes, receivedBy: input.receivedBy, byHand: input.byHand,
+      vehicleExpensePkr: input.vehicleExpensePkr,
+      isCustomerOwned: input.isCustomerOwned, ownerPartyId: input.ownerPartyId,
+      items,
+      clientToken: input.clientToken ? `${input.clientToken}:corrected` : undefined,
+    });
+    if (!created.success || !(created.data as { id?: string })?.id) {
+      return fail(created.error ?? "Could not create the corrected inward voucher; the original is unchanged.");
+    }
+    const correctedId = (created.data as { id: string }).id;
+    const reversed = await reverseInward(
+      id, `Edit correction: ${input.reason.trim()}`,
+      input.clientToken ? `${input.clientToken}:reverse` : undefined,
+    );
+    if (!reversed.success) {
+      await deleteInwardDraft(correctedId);
+      return fail(reversed.error ?? "Could not reverse the original inward voucher; nothing was changed.");
+    }
+    const posted = await postInward(
+      correctedId,
+      input.clientToken ? `${input.clientToken}:post` : undefined,
+    );
+    if (!posted.success) {
+      const restore = await createInwardDraft({
+        partyId: original.party_id, godownId: original.godown_id, date: original.date,
+        biltyNo: original.bilty_no ?? undefined, vehicleNo: original.vehicle_no ?? undefined,
+        transportCompany: original.transport_company ?? undefined,
+        notes: original.notes ?? undefined,
+        receivedBy: original.received_by ?? undefined, byHand: original.by_hand ?? undefined,
+        vehicleExpensePkr: original.vehicle_expense_pkr ?? undefined,
+        isCustomerOwned: original.is_customer_owned ?? undefined,
+        ownerPartyId: original.owner_party_id ?? undefined,
+        items: origItems.map((it) => ({
+          productId: it.product_id as string, bags: Number(it.bags_count) || 0,
+          grossWeightKg: Number(it.gross_weight_kg) || 0,
+          tareWeightKg: Number(it.tare_weight_kg) || 0,
+          ratePerUnit: Number(it.rate_per_unit) || 0,
+          lotNo: (it.lot_no as string | null) ?? undefined,
+        })),
+        clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+      });
+      const restoreId = (restore.data as { id?: string } | undefined)?.id;
+      const restored = restore.success && restoreId
+        ? await postInward(restoreId, input.clientToken ? `${input.clientToken}:restore-post` : undefined)
+        : restore;
+      return fail(
+        `Corrected inward voucher could not be posted (${posted.error ?? "unknown error"}). ` +
+        (restored.success
+          ? `The original was restored as ${(restored.data as { voucher_no?: string })?.voucher_no ?? "a new voucher"}.`
+          : `Restoring the original also failed (${restored.error ?? "unknown error"}) — check Inward before re-entering.`),
+      );
+    }
+    const result = { corrected: posted.data, original: reversed.data };
+    await storeIdempotency(
+      supabase, "inward:edit-posted", input.clientToken, "inward",
+      correctedId, String((posted.data as { voucher_no?: string })?.voucher_no ?? ""), result,
+    );
+    await logAudit(supabase, {
+      action: "update", entityType: "incoming_goods", entityId: correctedId,
+      voucherNo: (posted.data as { voucher_no?: string })?.voucher_no,
+      before: { voucher_no: original.voucher_no, total_net_weight_kg: original.total_net_weight_kg },
+      after: { total_net_weight_kg: (posted.data as { total_net_weight_kg?: number })?.total_net_weight_kg },
+      reason: input.reason.trim(), userId: gate.actor.userId, userEmail: gate.actor.email,
     });
     revalidateInward();
     return ok(result);

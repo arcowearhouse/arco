@@ -135,6 +135,17 @@ async function checkIdempotency(supabase: Db, scope: string, clientToken?: strin
   return null;
 }
 
+async function storeIdempotency(
+  supabase: Db, scope: string, clientToken: string | undefined,
+  voucherType: string, voucherId: string, voucherNo: string, result: unknown,
+): Promise<void> {
+  if (!clientToken) return;
+  await supabase.from("idempotency_keys").upsert(
+    { client_token: clientToken, scope, voucher_type: voucherType, voucher_id: voucherId, voucher_no: voucherNo, result },
+    { onConflict: "client_token,scope" },
+  );
+}
+
 async function stockBalance(supabase: Db, godownId: string, productId: string, partyId: string | null): Promise<number> {
   let query = supabase
     .from("stock_ledger")
@@ -185,6 +196,7 @@ export interface CreateJobDraftInput {
   isCustomerOwned?: boolean;
   date?: string;
   notes?: string;
+  clientToken?: string;
 }
 
 // ---------------- Reads ----------------
@@ -315,6 +327,8 @@ export async function createJobDraft(input: CreateJobDraftInput): Promise<Action
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "machinery:create", input.clientToken);
+    if (replay) return replay;
     // Server-side is_active check on every selected product.
     const activeError = await checkProductsActive(supabase, [
       input.inputProductId,
@@ -378,6 +392,7 @@ export async function createJobDraft(input: CreateJobDraftInput): Promise<Action
         return fail(lError.message);
       }
     }
+    await storeIdempotency(supabase, "machinery:create", input.clientToken, "machinery_job", job.id, job.job_no, job);
     revalidateMachinery();
     return ok(job);
   } catch (e) {
@@ -483,6 +498,9 @@ export async function updateJobDraft(id: string, input: CreateJobDraftInput): Pr
         rate: input.rate,
         service_charge: charge,
         is_customer_owned: input.isCustomerOwned ?? false,
+        ...(input.operatorName !== undefined ? { operator_name: input.operatorName?.trim() || null } : {}),
+        ...(input.date !== undefined ? { date: input.date } : {}),
+        ...(input.notes !== undefined ? { notes: input.notes ?? null } : {}),
       })
       .eq("id", id)
       .eq("status", "draft")
@@ -1013,6 +1031,147 @@ export async function getMachineryInitData(): Promise<ActionResult<{
       godowns: (Array.isArray(g.data) ? g.data : []) as any[],
       processingTypes: pTypes,
     });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+// ---------------- Edit posted job (reverse + corrected repost) ----------------
+function jobInputFromRow(job: Record<string, any>): CreateJobDraftInput {
+  const lines = (Array.isArray(job.machinery_job_lines) ? job.machinery_job_lines : [])
+    .slice()
+    .sort((a: any, b: any) => Number(a.line_no ?? 0) - Number(b.line_no ?? 0));
+  return {
+    customerId: job.customer_id, machineId: job.machine_id, godownId: job.godown_id,
+    processingType: job.processing_type, operatorName: job.operator_name ?? undefined,
+    inputProductId: job.input_product_id, inputWeightKg: Number(job.input_weight_kg) || 0,
+    outputProductId: job.output_product_id ?? undefined, outputWeightKg: Number(job.output_weight_kg) || 0,
+    byproductProductId: job.byproduct_product_id ?? undefined, byproductWeightKg: Number(job.byproduct_weight_kg) || 0,
+    wasteWeightKg: Number(job.waste_weight_kg) || 0,
+    lines: lines.length
+      ? lines.map((l: any) => ({
+          inputProductId: l.input_product_id, inputQtyKg: Number(l.input_qty_kg) || 0,
+          outputProductId: l.output_product_id ?? undefined, outputQtyKg: Number(l.output_qty_kg) || 0,
+          byproductProductId: l.byproduct_product_id ?? undefined, byproductQtyKg: Number(l.byproduct_qty_kg) || 0,
+        }))
+      : undefined,
+    bags: job.bags ?? undefined, rateBasis: job.rate_basis, rate: Number(job.rate) || 0,
+    maundKg: job.maund_kg ?? undefined, isCustomerOwned: !!job.is_customer_owned,
+    date: job.date, notes: job.notes ?? undefined,
+  };
+}
+
+/**
+ * Edit a machinery job. Draft: rewritten in place. Posted: original
+ * reversed (output/by-product taken back, input restored), corrected
+ * job created and posted — stock and service charge both follow the
+ * corrected entry. Blocked while a posted invoice bills the job
+ * (delete that invoice first). Pre-flight + rollback as in
+ * production editBatch.
+ */
+export async function editJob(id: string, input: CreateJobDraftInput, clientToken?: string): Promise<ActionResult> {
+  try {
+    if (!id) return fail("id is required");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "machinery:edit", clientToken);
+    if (replay) return replay;
+    const { data: original, error } = await supabase
+      .from("machinery_jobs").select("*, machinery_job_lines(*)").eq("id", id).maybeSingle();
+    if (error) return fail(error.message);
+    if (!original) return fail("Job not found");
+    if (original.status === "draft") {
+      const updated = await updateJobDraft(id, input);
+      if (!updated.success) return updated;
+      await storeIdempotency(supabase, "machinery:edit", clientToken, "machinery_job", id, original.job_no, updated.data);
+      return updated;
+    }
+    if (original.status !== "posted") {
+      return fail(`Only a draft or posted job can be edited (status: ${original.status})`);
+    }
+    const { data: billed } = await supabase
+      .from("customer_invoices").select("invoice_no")
+      .eq("source_type", "machinery_job").eq("source_id", id).eq("status", "posted").limit(1);
+    if (billed?.length) {
+      return fail(`Cannot edit job ${original.job_no}: invoice ${billed[0].invoice_no} already bills it — delete that invoice first, then edit. Nothing was changed.`);
+    }
+    // Net stock effect of reversing the original, per pool.
+    const oldOwner: string | null = original.is_customer_owned ? original.customer_id : null;
+    const oldInput = jobInputFromRow(original);
+    const reversalNet = new Map<string, number>();
+    const addNet = (productId: string | null | undefined, qty: number) => {
+      if (!productId || !qty) return;
+      const key = `${original.godown_id}|${productId}|${oldOwner ?? ""}`;
+      reversalNet.set(key, roundWeight((reversalNet.get(key) ?? 0) + qty));
+    };
+    const oldLines = oldInput.lines ?? [{
+      inputProductId: oldInput.inputProductId, inputQtyKg: oldInput.inputWeightKg,
+      outputProductId: oldInput.outputProductId, outputQtyKg: oldInput.outputWeightKg ?? 0,
+      byproductProductId: oldInput.byproductProductId, byproductQtyKg: oldInput.byproductWeightKg ?? 0,
+    }];
+    for (const l of oldLines) {
+      addNet(l.inputProductId, l.inputQtyKg);
+      addNet(l.outputProductId, -(l.outputQtyKg ?? 0));
+      addNet(l.byproductProductId, -(l.byproductQtyKg ?? 0));
+    }
+    for (const [key, delta] of reversalNet) {
+      if (delta >= 0) continue;
+      const productId = key.split("|")[1];
+      const available = await stockBalance(supabase, original.godown_id, productId, oldOwner);
+      if (available < -delta) {
+        return fail(`Cannot edit job ${original.job_no}: product ${productId} has only ${available} kg on hand, reversing needs ${-delta} kg. Nothing was changed.`);
+      }
+    }
+    const newOwner: string | null = input.isCustomerOwned ? input.customerId : null;
+    const newLines = input.lines?.length
+      ? input.lines
+      : [{ inputProductId: input.inputProductId, inputQtyKg: input.inputWeightKg }];
+    const needByProduct = new Map<string, number>();
+    for (const l of newLines) {
+      needByProduct.set(l.inputProductId, roundWeight((needByProduct.get(l.inputProductId) ?? 0) + l.inputQtyKg));
+    }
+    for (const [productId, qty] of needByProduct) {
+      let available = await stockBalance(supabase, input.godownId, productId, newOwner);
+      available = roundWeight(available + (reversalNet.get(`${input.godownId}|${productId}|${newOwner ?? ""}`) ?? 0));
+      if (available < qty) {
+        return fail(`Cannot edit job ${original.job_no}: product ${productId} would have ${available} kg after reversing the original, corrected job needs ${qty} kg. Nothing was changed.`);
+      }
+    }
+    const token = clientToken ?? `machinery-edit-${id}-${Date.now()}`;
+    const reversed = await reverseJob(id, `Edit of ${original.job_no}: corrected entry follows`, `${token}:reverse`);
+    if (!reversed.success) return fail(reversed.error ?? "Could not reverse the original job. Nothing was changed.");
+    const rollback = async (why: string): Promise<ActionResult> => {
+      const clone = await createJobDraft({ ...oldInput, clientToken: `${token}:rollback-create` });
+      if (clone.success && (clone.data as { id?: string })?.id) {
+        const reposted = await postJob((clone.data as { id: string }).id, `${token}:rollback-post`);
+        if (reposted.success) {
+          return fail(`${why} The original job was restored as ${(reposted.data as { job_no?: string })?.job_no ?? "a new job"} — stock and charge are back as they were.`);
+        }
+      }
+      return fail(`${why} The original ${original.job_no} is reversed and could not be restored automatically — re-enter it from the job list.`);
+    };
+    const created = await createJobDraft({ ...input, clientToken: `${token}:create` });
+    if (!created.success || !(created.data as { id?: string })?.id) {
+      return rollback(`Could not create the corrected job: ${created.error ?? "unknown error"}.`);
+    }
+    const newId = (created.data as { id: string }).id;
+    const posted = await postJob(newId, `${token}:post`);
+    if (!posted.success) {
+      const draftNo = (created.data as { job_no?: string }).job_no ?? newId;
+      const result = await rollback(`Could not post the corrected job ${draftNo}: ${posted.error ?? "unknown error"}.`);
+      return fail(`${result.error} The corrected draft ${draftNo} is kept in the list.`);
+    }
+    await logAudit(supabase, {
+      action: "update", entityType: "machinery_job", entityId: id, voucherNo: original.job_no,
+      before: { status: "posted", service_charge: original.service_charge },
+      after: { status: "reversed", corrected_job_id: newId, service_charge: (posted.data as { service_charge?: number })?.service_charge ?? null },
+      reason: `Edit of ${original.job_no}`,
+      userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    await storeIdempotency(supabase, "machinery:edit", clientToken, "machinery_job", newId, (posted.data as { job_no?: string })?.job_no ?? "", posted.data);
+    revalidateMachinery();
+    return ok(posted.data);
   } catch (e) {
     return fail(errMessage(e));
   }

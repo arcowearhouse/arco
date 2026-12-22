@@ -358,6 +358,10 @@ export async function createGatePassDraft(input: {
   /** Reference-only attachment link + note (never required). */
   attachmentUrl?: string;
   attachmentNote?: string;
+  /** Duplicate guard: same token replays the created draft instead of
+   *  creating a second pass (stored in idempotency_keys; gate_passes
+   *  has no client_token column). */
+  clientToken?: string;
   items: {
     productId: string;
     bags: number;
@@ -388,6 +392,8 @@ export async function createGatePassDraft(input: {
     const supabase = await createClient();
     const gate = await requireWrite(supabase);
     if ("error" in gate) return fail(gate.error);
+    const tokenReplay = await checkIdempotency(supabase, "gatepass:create", input.clientToken);
+    if (tokenReplay) return tokenReplay;
     // Manual Gate Pass No must be unique (pass_no is UNIQUE NOT NULL):
     // reject a duplicate up front with a clear error, before any
     // auto number is consumed. The insert below also maps a unique
@@ -539,16 +545,19 @@ export async function createGatePassDraft(input: {
       await supabase.from("gate_passes").delete().eq("id", pass.id);
       return fail(iError.message);
     }
+    const createdResult = { ...pass, items: lines, duplicateOrderRefWarning };
+    await storeIdempotency(supabase, "gatepass:create", input.clientToken, "gatepass", pass.id, pass.pass_no, createdResult);
     revalidateGatepass();
-    return ok({ ...pass, items: lines, duplicateOrderRefWarning });
+    return ok(createdResult);
   } catch (e) {
     return fail(errMessage(e));
   }
 }
 
 // ---------------- Draft edit / delete ----------------
-/** Hard-deletes a DRAFT gate pass (no stock has moved yet). Posted
- * passes are removed with reverseGatePass instead. */
+/** Hard-deletes a DRAFT or AWAITING-APPROVAL gate pass (no stock has
+ * moved yet for either). Posted passes are removed with
+ * reverseGatePass instead. */
 export async function deleteGatePassDraft(id: string): Promise<ActionResult> {
   try {
     if (!id) return fail("id is required");
@@ -557,17 +566,17 @@ export async function deleteGatePassDraft(id: string): Promise<ActionResult> {
     if ("error" in gate) return fail(gate.error);
     const { data: existing } = await supabase.from("gate_passes").select("id, pass_no, status").eq("id", id).maybeSingle();
     if (!existing) return fail("Gate pass not found");
-    if (existing.status !== "draft") return fail("Only a draft gate pass can be deleted — delete a posted pass to reverse its stock instead");
+    if (existing.status !== "draft" && existing.status !== "awaiting_approval") return fail("Only a draft or awaiting-approval gate pass can be deleted this way — delete a posted pass to reverse its stock instead");
     const { error: itemsError } = await supabase.from("gate_pass_items").delete().eq("gate_pass_id", id);
     if (itemsError) return fail(itemsError.message);
-    const { error } = await supabase.from("gate_passes").delete().eq("id", id).eq("status", "draft");
+    const { error } = await supabase.from("gate_passes").delete().eq("id", id).eq("status", existing.status);
     if (error) return fail(error.message);
     await logAudit(supabase, {
       action: "delete",
       entityType: "gate_passes",
       entityId: id,
       voucherNo: existing.pass_no,
-      before: { status: "draft" },
+      before: { status: existing.status },
       userId: gate.actor.userId,
       userEmail: gate.actor.email,
     });
@@ -578,8 +587,9 @@ export async function deleteGatePassDraft(id: string): Promise<ActionResult> {
   }
 }
 
-/** Rewrites a DRAFT gate pass in place (header + lines). No stock has
- * moved for a draft, so there is nothing to reverse. */
+/** Rewrites a DRAFT or AWAITING-APPROVAL gate pass in place (header +
+ * lines, status kept). No stock has moved for either, so there is
+ * nothing to reverse. */
 export async function updateGatePassDraft(
   id: string,
   input: {
@@ -620,7 +630,7 @@ export async function updateGatePassDraft(
     if ("error" in gate) return fail(gate.error);
     const { data: existing } = await supabase.from("gate_passes").select("id, pass_no, status").eq("id", id).maybeSingle();
     if (!existing) return fail("Gate pass not found");
-    if (existing.status !== "draft") return fail("Only a draft gate pass can be edited — delete a posted pass and issue a new one instead");
+    if (existing.status !== "draft" && existing.status !== "awaiting_approval") return fail("Only a draft or awaiting-approval gate pass can be edited in place — edit a posted pass to create a corrected entry instead");
     // A changed manual number must not collide with another pass.
     if (manualPassNo && manualPassNo !== existing.pass_no) {
       const { data: dupe, error: dupeError } = await supabase
@@ -650,7 +660,7 @@ export async function updateGatePassDraft(
         total_weight_kg: totalWeight,
       })
       .eq("id", id)
-      .eq("status", "draft")
+      .eq("status", existing.status)
       .select()
       .single();
     if (error) {
@@ -1253,6 +1263,359 @@ export async function returnGatePass(
   }
 }
 
+
+// ---------------- Edit/Delete completion ----------------
+//
+// A pass awaiting approval has moved no stock, so it edits/deletes
+// like a draft (updateGatePassDraft / deleteGatePassDraft accept it).
+// A POSTED pass is never edited in place: Edit creates a corrected
+// pass, reverses the original with the mandatory reason, and posts
+// the correction, so stock is restored and re-deducted exactly.
+// Return rows are listed with Edit/Delete: deleting a return removes
+// its restock (outward ledger row) and recomputes the pass status;
+// editing a return reverses it and records the corrected return.
+
+/** All gate-pass return rows, newest first, with pass/customer names. */
+export async function listGatePassReturns(): Promise<ActionResult> {
+  try {
+    const supabase = await createClient();
+    const gate = await requireSignedIn(supabase);
+    if (!gate.ok) return fail(gate.error);
+    const { data, error } = await supabase
+      .from("gate_pass_returns")
+      .select("*, gate_passes(pass_no, customer_id, godown_id, status)")
+      .order("date", { ascending: false });
+    if (error) return fail(error.message);
+    return ok(data ?? []);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/**
+ * Deletes one return row: its accepted restock is taken back out of
+ * stock (outward ledger row, entry_kind 'return_reversal'), the row
+ * is removed, and the pass status is recomputed from the returns
+ * that remain. Refused when the restocked quantity has already been
+ * dispatched again (removing it would drive the pool negative) or
+ * when the pass itself was reversed (its remaining stock was already
+ * restored by the reversal).
+ */
+export async function reverseGatePassReturn(returnId: string, reason: string): Promise<ActionResult> {
+  try {
+    if (!returnId) return fail("returnId is required");
+    if (!reason?.trim()) return fail("A reason is mandatory to delete a gate pass return");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const { data: ret, error: retError } = await supabase
+      .from("gate_pass_returns").select("*").eq("id", returnId).maybeSingle();
+    if (retError) return fail(retError.message);
+    if (!ret) return fail("Gate pass return not found");
+    const { data: pass, error: passError } = await supabase
+      .from("gate_passes").select("*, gate_pass_items(*)").eq("id", ret.gate_pass_id).single();
+    if (passError) return fail(passError.message);
+    if (pass.status === "reversed") {
+      return fail(`Gate pass ${pass.pass_no} was reversed; its returns can no longer be deleted separately.`);
+    }
+    if (pass.status !== "posted" && pass.status !== "partially_returned" && pass.status !== "returned") {
+      return fail(`Returns of a ${pass.status} gate pass cannot be deleted.`);
+    }
+    const qtyKg = roundWeight(Number(ret.qty_kg) || 0);
+    const restocked = ret.restock_decision !== "rejected";
+    if (restocked && qtyKg > 0) {
+      const available = await physicalBalance(supabase, pass.godown_id, ret.product_id, ret.party_id ?? null);
+      if (available < qtyKg) {
+        return fail(
+          `Cannot delete this return: only ${available} kg of the product is in the godown for this owner, ` +
+          `but removing the return needs ${qtyKg} kg (the restocked goods were already dispatched again).`,
+        );
+      }
+      const { data: priorReversals } = await supabase
+        .from("stock_ledger").select("id")
+        .eq("voucher_type", "gatepass").eq("voucher_id", pass.id)
+        .eq("entry_kind", "return_reversal");
+      await appendLedger(
+        supabase,
+        {
+          voucher_type: "gatepass", voucher_id: pass.id, voucher_no: pass.pass_no,
+          godown_id: pass.godown_id, product_id: ret.product_id,
+          party_id: ret.party_id ?? null, inward_qty: 0, outward_qty: qtyKg,
+          notes: `Return deleted (${returnId}): ${reason.trim()}`,
+          entryKind: "return_reversal", lineNo: (priorReversals ?? []).length,
+        },
+        gate.actor.userId,
+      );
+    }
+    const { error: delError } = await supabase.from("gate_pass_returns").delete().eq("id", returnId);
+    if (delError) return fail(delError.message);
+    // Recompute pass status from the returns that remain.
+    const dispatchedTotal = roundWeight(
+      ((pass.gate_pass_items ?? []) as { net_weight_kg: number }[])
+        .reduce((s, i) => s + (Number(i.net_weight_kg) || 0), 0),
+    );
+    const { data: remaining } = await supabase
+      .from("gate_pass_returns").select("qty_kg").eq("gate_pass_id", pass.id);
+    const returnedTotal = roundWeight(
+      ((remaining ?? []) as { qty_kg: number }[]).reduce((s, r) => s + (Number(r.qty_kg) || 0), 0),
+    );
+    const newStatus = returnedTotal <= 0
+      ? "posted"
+      : gatePassStatusAfterReturn(dispatchedTotal, returnedTotal);
+    const { data: updated, error: uError } = await supabase
+      .from("gate_passes")
+      .update({
+        status: newStatus,
+        ...(returnedTotal <= 0 ? { return_reason: null, returned_at: null } : {}),
+        updated_by: gate.actor.userId,
+      })
+      .eq("id", pass.id)
+      .select()
+      .single();
+    if (uError) return fail(uError.message);
+    await logAudit(supabase, {
+      action: "reverse", entityType: "gate_pass_returns", entityId: returnId,
+      voucherNo: pass.pass_no,
+      before: { qty_kg: qtyKg, status: pass.status },
+      after: { status: newStatus },
+      reason: reason.trim(), userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidateGatepass();
+    return ok({ returnId, pass: updated, status: newStatus });
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/**
+ * Edit one return row: the original return is deleted (restock
+ * removed) and a corrected return is recorded for the same
+ * product/owner. If the corrected return cannot be recorded, the
+ * original return is re-recorded as compensation.
+ */
+export async function editGatePassReturn(
+  returnId: string,
+  input: {
+    qtyKg: number;
+    condition?: string;
+    restockDecision?: "accepted" | "rejected";
+    reason: string;
+    clientToken?: string;
+  },
+): Promise<ActionResult> {
+  try {
+    if (!input.reason?.trim()) return fail("A reason is mandatory to edit a gate pass return");
+    if (!(Number(input.qtyKg) > 0)) return fail("Return quantity must be > 0");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "gatepass:return-edit", input.clientToken);
+    if (replay) return replay;
+    const { data: ret } = await supabase
+      .from("gate_pass_returns").select("*").eq("id", returnId).maybeSingle();
+    if (!ret) return fail("Gate pass return not found");
+    const reversed = await reverseGatePassReturn(returnId, `Edit correction: ${input.reason.trim()}`);
+    if (!reversed.success) return fail(reversed.error ?? "Could not delete the original return; nothing was changed.");
+    const corrected = await returnGatePass(
+      ret.gate_pass_id,
+      {
+        reason: ret.reason?.trim() ? ret.reason : input.reason.trim(),
+        items: [{
+          productId: ret.product_id, qtyKg: roundWeight(Number(input.qtyKg)),
+          partyId: ret.party_id ?? null,
+          condition: input.condition?.trim() || ret.condition || undefined,
+          restockDecision: input.restockDecision ?? ret.restock_decision ?? "accepted",
+        }],
+      },
+      input.clientToken ? `${input.clientToken}:corrected` : undefined,
+    );
+    if (!corrected.success) {
+      const restored = await returnGatePass(
+        ret.gate_pass_id,
+        {
+          reason: ret.reason?.trim() ? ret.reason : "Restore after failed return edit",
+          items: [{
+            productId: ret.product_id, qtyKg: roundWeight(Number(ret.qty_kg) || 0),
+            partyId: ret.party_id ?? null,
+            condition: ret.condition || undefined,
+            restockDecision: ret.restock_decision ?? "accepted",
+          }],
+        },
+        input.clientToken ? `${input.clientToken}:restore` : undefined,
+      );
+      return fail(
+        `Corrected return could not be recorded (${corrected.error ?? "unknown error"}). ` +
+        (restored.success
+          ? "The original return was restored."
+          : `Restoring the original return also failed (${restored.error ?? "unknown error"}) — check the gate pass before re-entering.`),
+      );
+    }
+    const result = { corrected: corrected.data, originalReturnId: returnId };
+    await storeIdempotency(
+      supabase, "gatepass:return-edit", input.clientToken, "gatepass",
+      ret.gate_pass_id, String((corrected.data as { pass_no?: string })?.pass_no ?? ""),
+      result,
+    );
+    revalidateGatepass();
+    return ok(result);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
+/**
+ * Edit a POSTED gate pass: corrected pass created, original reversed
+ * with reason (stock restored), correction posted (stock re-deducted;
+ * when approval is required the correction goes to awaiting_approval
+ * instead and deducts on approval). Partially/fully returned passes
+ * are refused — their returns already moved part of the stock, so
+ * edit the returns or delete the pass and issue a new one. `items`
+ * may be omitted to preserve the original lines (header-only edit).
+ * The corrected pass gets a NEW pass number; the original number is
+ * never reused.
+ */
+export async function editPostedGatePass(
+  id: string,
+  input: {
+    customerId: string;
+    godownId: string;
+    vehicleNo?: string;
+    driverName?: string;
+    driverPhone?: string;
+    transporter?: string;
+    orderRef?: string;
+    receiverName?: string;
+    receiverContact?: string;
+    dispatchMode?: string;
+    notes?: string;
+    date?: string;
+    items?: {
+      productId: string; bags: number; netWeightKg: number;
+      grossWeightKg?: number; partyId?: string;
+    }[];
+    reason: string;
+    clientToken?: string;
+  },
+): Promise<ActionResult> {
+  try {
+    if (!input.reason?.trim()) return fail("A reason is mandatory to edit a posted gate pass");
+    const supabase = await createClient();
+    const gate = await requireWrite(supabase);
+    if ("error" in gate) return fail(gate.error);
+    const replay = await checkIdempotency(supabase, "gatepass:edit-posted", input.clientToken);
+    if (replay) return replay;
+    const { data: original, error } = await supabase
+      .from("gate_passes").select("*, gate_pass_items(*)").eq("id", id).maybeSingle();
+    if (error) return fail(error.message);
+    if (!original) return fail("Gate pass not found");
+    if (original.status === "partially_returned" || original.status === "returned") {
+      return fail(`Gate pass ${original.pass_no} has returns recorded; edit or delete those returns first, or delete the pass and issue a new one.`);
+    }
+    if (original.status !== "posted") {
+      return fail(`Only a posted gate pass is edited this way (status: ${original.status}) — a draft or awaiting-approval pass edits in place.`);
+    }
+    const origItems = (original.gate_pass_items ?? []) as Record<string, unknown>[];
+    const items = input.items?.length
+      ? input.items
+      : origItems.map((it) => ({
+          productId: it.product_id as string, bags: Number(it.bags_count) || 0,
+          netWeightKg: Number(it.net_weight_kg) || 0,
+          grossWeightKg: Number(it.gross_weight_kg) || undefined,
+          partyId: (it.party_id as string | null) ?? undefined,
+        }));
+    // Stock pre-check: after the reversal the original dispatch is
+    // back in the godown, so the correction may use available +
+    // original quantity per pool (same godown only).
+    const required = aggregatePoolQuantities(items.map((i) => ({
+      productId: i.productId, partyId: i.partyId ?? null, qtyKg: roundWeight(i.netWeightKg),
+    })));
+    for (const { productId, partyId, qtyKg } of required) {
+      const available = await physicalBalance(supabase, input.godownId, productId, partyId);
+      const restoredQty = input.godownId === original.godown_id
+        ? roundWeight(origItems
+            .filter((it) => it.product_id === productId && ((it.party_id as string | null) ?? null) === partyId)
+            .reduce((s, it) => s + (Number(it.net_weight_kg) || 0), 0))
+        : 0;
+      if (available + restoredQty < qtyKg) {
+        return fail(
+          `Insufficient stock for the corrected gate pass: product ${productId} has ` +
+          `${roundWeight(available + restoredQty)} kg available (including the original dispatch being reversed), correction needs ${qtyKg} kg. Nothing was changed.`,
+        );
+      }
+    }
+    const created = await createGatePassDraft({
+      customerId: input.customerId, godownId: input.godownId,
+      vehicleNo: input.vehicleNo, driverName: input.driverName,
+      driverPhone: input.driverPhone, transporter: input.transporter,
+      orderRef: input.orderRef, receiverName: input.receiverName,
+      receiverContact: input.receiverContact, dispatchMode: input.dispatchMode,
+      notes: input.notes, date: input.date ?? original.date, items,
+      clientToken: input.clientToken ? `${input.clientToken}:corrected` : undefined,
+    });
+    if (!created.success || !(created.data as { id?: string })?.id) {
+      return fail(created.error ?? "Could not create the corrected gate pass; the original is unchanged.");
+    }
+    const correctedId = (created.data as { id: string }).id;
+    const reversed = await reverseGatePass(
+      id, `Edit correction: ${input.reason.trim()}`,
+      input.clientToken ? `${input.clientToken}:reverse` : undefined,
+    );
+    if (!reversed.success) {
+      await deleteGatePassDraft(correctedId);
+      return fail(reversed.error ?? "Could not reverse the original gate pass; nothing was changed.");
+    }
+    const posted = await postGatePass(
+      correctedId,
+      input.clientToken ? `${input.clientToken}:post` : undefined,
+    );
+    if (!posted.success) {
+      const restore = await createGatePassDraft({
+        customerId: original.customer_id, godownId: original.godown_id,
+        vehicleNo: original.vehicle_no || undefined, driverName: original.driver_name || undefined,
+        driverPhone: original.driver_phone ?? undefined, transporter: original.transporter ?? undefined,
+        orderRef: original.order_ref ?? undefined,
+        receiverName: original.receiver_name ?? undefined,
+        receiverContact: original.receiver_contact ?? undefined,
+        dispatchMode: original.dispatch_mode ?? undefined,
+        notes: original.notes ?? undefined, date: original.date,
+        items: origItems.map((it) => ({
+          productId: it.product_id as string, bags: Number(it.bags_count) || 0,
+          netWeightKg: Number(it.net_weight_kg) || 0,
+          grossWeightKg: Number(it.gross_weight_kg) || undefined,
+          partyId: (it.party_id as string | null) ?? undefined,
+        })),
+        clientToken: input.clientToken ? `${input.clientToken}:restore` : undefined,
+      });
+      const restoreId = (restore.data as { id?: string } | undefined)?.id;
+      const restored = restore.success && restoreId
+        ? await postGatePass(restoreId, input.clientToken ? `${input.clientToken}:restore-post` : undefined)
+        : restore;
+      return fail(
+        `Corrected gate pass could not be posted (${posted.error ?? "unknown error"}). ` +
+        (restored.success
+          ? `The original was restored as ${(restored.data as { pass_no?: string })?.pass_no ?? "a new gate pass"}.`
+          : `Restoring the original also failed (${restored.error ?? "unknown error"}) — check Gate Pass before re-entering.`),
+      );
+    }
+    const result = { corrected: posted.data, original: reversed.data };
+    await storeIdempotency(
+      supabase, "gatepass:edit-posted", input.clientToken, "gatepass",
+      correctedId, String((posted.data as { pass_no?: string })?.pass_no ?? ""), result,
+    );
+    await logAudit(supabase, {
+      action: "update", entityType: "gate_passes", entityId: correctedId,
+      voucherNo: (posted.data as { pass_no?: string })?.pass_no,
+      before: { pass_no: original.pass_no, total_weight_kg: original.total_weight_kg },
+      after: { total_weight_kg: (posted.data as { total_weight_kg?: number })?.total_weight_kg },
+      reason: input.reason.trim(), userId: gate.actor.userId, userEmail: gate.actor.email,
+    });
+    revalidateGatepass();
+    return ok(result);
+  } catch (e) {
+    return fail(errMessage(e));
+  }
+}
+
 /** Unified init data for /gatepass page — replaces 7 client roundtrips with 1 */
 export async function getGatePassInitData(): Promise<ActionResult<{
   passes: unknown[];
@@ -1262,9 +1625,10 @@ export async function getGatePassInitData(): Promise<ActionResult<{
   summary: unknown[];
   packagingTypes: unknown[];
   company: unknown;
+  returns: unknown[];
 }>> {
   try {
-    const [gp, g, pr, pa, sm, pk, co] = await Promise.all([
+    const [gp, g, pr, pa, sm, pk, co, rt] = await Promise.all([
       listGatePasses(),
       listGodowns(),
       listProducts(),
@@ -1272,6 +1636,7 @@ export async function getGatePassInitData(): Promise<ActionResult<{
       getStockSummary(),
       listPackagingTypes(),
       getCompanySettings(),
+      listGatePassReturns(),
     ]);
     return ok({
       passes: (Array.isArray(gp.data) ? gp.data : []) as any[],
@@ -1281,6 +1646,7 @@ export async function getGatePassInitData(): Promise<ActionResult<{
       summary: (Array.isArray(sm.data) ? sm.data : []) as any[],
       packagingTypes: (Array.isArray(pk.data) ? pk.data : []) as any[],
       company: co.data ?? null,
+      returns: (Array.isArray(rt.data) ? rt.data : []) as any[],
     });
   } catch (e) {
     return fail(errMessage(e));

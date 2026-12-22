@@ -347,6 +347,76 @@ export async function setUserRole(
   return { success: true, data };
 }
 
+/**
+ * Edit an operator profile — display name and active/inactive —
+ * Owner/Admin only, audited, reason mandatory. Deactivating is the
+ * Delete equivalent for a login (the auth user itself is removed in
+ * Supabase Authentication, never from here): an inactive profile
+ * fails closed in getCurrentActor. Guards: you cannot deactivate
+ * yourself, and the last active Owner/Admin cannot be deactivated.
+ */
+export async function updateUserProfile(input: {
+  targetUserId: string;
+  displayName?: string;
+  isActive?: boolean;
+  reason: string;
+}): Promise<ActionResult> {
+  const { db, error } = await getDb();
+  if (!db) return { success: false, error };
+  const gate = await requireRole(db, OWNER_ONLY);
+  if (!gate.ok) return { success: false, error: gate.error };
+  if (!input.targetUserId || !input.reason?.trim()) {
+    return { success: false, error: "targetUserId and a reason are required for profile changes." };
+  }
+  const displayName = input.displayName?.trim();
+  if (displayName !== undefined && !displayName) {
+    return { success: false, error: "Display name cannot be empty." };
+  }
+  const { data: before } = await db
+    .from("profiles")
+    .select("role, display_name, is_active")
+    .eq("id", input.targetUserId)
+    .maybeSingle();
+  if (!before) return { success: false, error: "Operator profile not found." };
+  const deactivating = input.isActive === false && before.is_active !== false;
+  if (deactivating && input.targetUserId === gate.actor.userId) {
+    return { success: false, error: "You cannot deactivate your own login." };
+  }
+  const beforeIsAdmin =
+    before.role === "owner_admin" || before.role === "owner" || before.role === "admin";
+  if (deactivating && beforeIsAdmin) {
+    const { data: activeProfiles, error: countError } = await db
+      .from("profiles").select("role").eq("is_active", true);
+    if (countError) {
+      return { success: false, error: "Cannot verify the last-admin guard; deactivation refused. " + countError.message };
+    }
+    const adminCount = (activeProfiles ?? []).filter(
+      (p: { role: string }) =>
+        p.role === "owner_admin" || p.role === "owner" || p.role === "admin",
+    ).length;
+    if (adminCount <= 1) {
+      return { success: false, error: "Cannot deactivate the last active Owner/Admin." };
+    }
+  }
+  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (displayName !== undefined) patch.display_name = displayName;
+  if (input.isActive !== undefined) patch.is_active = input.isActive;
+  const { data, error: uError } = await db
+    .from("profiles").update(patch).eq("id", input.targetUserId).select().single();
+  if (uError) return { success: false, error: uError.message };
+  clearActorCache(input.targetUserId);
+  await logAudit(db, {
+    action: "permission_change", entityType: "profiles", entityId: input.targetUserId,
+    before: { display_name: before.display_name, is_active: before.is_active },
+    after: {
+      display_name: displayName ?? before.display_name,
+      is_active: input.isActive ?? before.is_active,
+    },
+    reason: input.reason, userId: gate.actor.userId, userEmail: gate.actor.email,
+  });
+  return { success: true, data };
+}
+
 /** Sign out the current operator. */
 export async function signOutAction(): Promise<ActionResult> {
   const { db, error } = await getDb();

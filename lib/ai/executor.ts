@@ -8,7 +8,61 @@ export interface ToolExecutionResult {
   data?: any
 }
 
+const AI_WRITE_TOOLS = new Set([
+  'record_expense', 'record_customer_receipt', 'record_vendor_payment',
+  'record_stock_adjustment', 'record_daily_attendance',
+  'mark_bulk_attendance', 'create_party', 'create_product',
+])
+
+function stableHash(value: string): string {
+  let h = 5381
+  for (let i = 0; i < value.length; i++) h = ((h << 5) + h + value.charCodeAt(i)) >>> 0
+  return h.toString(36)
+}
+
+/**
+ * Token-guarded entry: a chat submission carries one clientToken, and
+ * each write tool call derives a deterministic key from it + tool +
+ * args. A retry of the same submission (or the model repeating the
+ * same call) replays the stored result from idempotency_keys instead
+ * of recording the write twice. Best-effort: if the keys table is not
+ * reachable the write still runs, exactly as before.
+ */
 export async function executeArcoTool(
+  toolName: string,
+  args: Record<string, any>,
+  actor: { userId: string; email: string | null; role: string; displayName?: string | null },
+  clientToken?: string
+): Promise<ToolExecutionResult> {
+  if (!clientToken || !AI_WRITE_TOOLS.has(toolName)) {
+    return executeArcoToolInner(toolName, args, actor)
+  }
+  const key = `${clientToken}:${toolName}:${stableHash(JSON.stringify(args ?? {}))}`
+  const supabase = await createClient()
+  try {
+    const { data } = await supabase.from('idempotency_keys')
+      .select('result').eq('client_token', key).eq('scope', 'ai:tool').maybeSingle()
+    if (data?.result) {
+      const stored = data.result as ToolExecutionResult
+      return { ...stored, details: `${stored.details} (already recorded — duplicate submission replayed, not written twice)` }
+    }
+  } catch { /* fall through to the write */ }
+  const result = await executeArcoToolInner(toolName, args, actor)
+  if (result.success) {
+    try {
+      await supabase.from('idempotency_keys').upsert(
+        {
+          client_token: key, scope: 'ai:tool', voucher_type: toolName,
+          voucher_id: key, voucher_no: toolName, result,
+        },
+        { onConflict: 'client_token,scope' },
+      )
+    } catch { /* best-effort guard */ }
+  }
+  return result
+}
+
+async function executeArcoToolInner(
   toolName: string,
   args: Record<string, any>,
   actor: { userId: string; email: string | null; role: string; displayName?: string | null }

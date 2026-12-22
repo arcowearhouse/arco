@@ -30,7 +30,7 @@ export async function POST(req: NextRequest) {
       email: actor.email,
       role: actor.role,
       displayName: actor.displayName || undefined
-    })
+    }, typeof body.clientToken === 'string' ? body.clientToken : undefined)
 
     return new Response(stream, {
       headers: {

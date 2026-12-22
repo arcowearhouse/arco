@@ -5,6 +5,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   timestamp: string
+  edited?: boolean
   thinking?: string
   status?: string
   actions?: {
@@ -171,4 +172,53 @@ export function createNewSession(firstUserPrompt: string): ChatSession {
     updatedAt: now,
     messages: []
   }
+}
+
+/** Rename one session (sidebar + chat header). Empty titles refused. */
+export function renameChatSession(id: string, title: string): boolean {
+  const clean = title.trim()
+  if (!clean || typeof window === 'undefined') return false
+  try {
+    const sessions = getChatSessions()
+    const session = sessions.find(s => s.id === id)
+    if (!session) return false
+    session.title = clean
+    session.updatedAt = new Date().toISOString()
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(sessions))
+    window.dispatchEvent(new CustomEvent('arco-chats-changed'))
+    return true
+  } catch (err) {
+    console.error('Failed to rename chat session:', err)
+    return false
+  }
+}
+
+/** Pure: messages with one edited in place (marked edited). */
+export function editMessageInList<T extends ChatMessage>(
+  messages: T[], messageId: string, content: string,
+): T[] {
+  const clean = content.trim()
+  if (!clean) return messages
+  return messages.map(m =>
+    m.id === messageId ? { ...m, content: clean, edited: true } : m,
+  )
+}
+
+/** Pure: messages without the deleted one. Local only — deleting a
+ * message never undoes a database action the AI already took. */
+export function deleteMessageFromList<T extends ChatMessage>(
+  messages: T[], messageId: string,
+): T[] {
+  return messages.filter(m => m.id !== messageId)
+}
+
+/** Persist an edited/deleted message list into its session. */
+export function saveSessionMessages(sessionId: string, messages: ChatMessage[]): void {
+  const existing = getChatSession(sessionId)
+  if (!existing) return
+  saveChatSession({
+    ...existing,
+    messages,
+    updatedAt: new Date().toISOString(),
+  })
 }
