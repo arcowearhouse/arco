@@ -11,8 +11,8 @@
  */
 import * as React from "react"
 import { CheckCircle2 } from "lucide-react"
-import { createAdjustment, postAdjustment } from "@/app/actions/inventory"
-import { postToken } from "@/lib/idempotency"
+import { createAdjustment, postAdjustment, editAdjustment } from "@/app/actions/inventory"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 import type { Godown, Party, Product } from "@/lib/types/database"
 import { formatWeight } from "@/lib/utils"
 import { SubmitSpinner } from "@/components/erp-ui"
@@ -34,6 +34,7 @@ export function InventoryAdjustmentDialog({
   parties,
   summary,
   onPosted,
+  editTarget,
 }: {
   open: boolean
   onClose: () => void
@@ -42,6 +43,8 @@ export function InventoryAdjustmentDialog({
   parties: Party[]
   summary: StockSummaryRow[]
   onPosted: (notice: string) => void
+  /** When set, edits this adjustment: draft in place + post, posted via reverse + corrected repost. */
+  editTarget?: any | null
 }) {
   const [godownId, setGodownId] = React.useState("")
   const [productId, setProductId] = React.useState("")
@@ -52,21 +55,33 @@ export function InventoryAdjustmentDialog({
   const [error, setError] = React.useState("")
   const [pending, setPending] = React.useState(false)
   const guard = React.useRef(false)
+  const tokenRef = React.useRef<string | null>(null)
 
   React.useEffect(() => {
     if (open) {
-      setGodownId(godowns[0]?.id ?? "")
-      setProductId(products[0]?.id ?? "")
-      setOwnerId("")
-      setAfter("")
-      setReason("")
-      setApprover("")
+      resetSubmissionToken(tokenRef)
+      if (editTarget) {
+        setGodownId(editTarget.godown_id ?? "")
+        setProductId(editTarget.product_id ?? "")
+        setOwnerId(editTarget.party_id ?? "")
+        setAfter(String(editTarget.quantity_after ?? ""))
+        setReason(editTarget.reason ?? "")
+        setApprover(editTarget.approver ?? "")
+      } else {
+        setGodownId(godowns[0]?.id ?? "")
+        setProductId(products[0]?.id ?? "")
+        setOwnerId("")
+        setAfter("")
+        setReason("")
+        setApprover("")
+      }
       setError("")
       setPending(false)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
-  const before = Number(
+  const summaryBefore = Number(
     summary.find(
       (r) =>
         r.product_id === productId &&
@@ -74,6 +89,13 @@ export function InventoryAdjustmentDialog({
         (r.party_id ?? null) === (ownerId || null),
     )?.balance_kg ?? 0,
   )
+  // Editing a posted adjustment reverses it first, so the corrected
+  // entry is recorded against balance-minus-original-delta (same pool).
+  const before = editTarget?.status === "posted"
+    && godownId === editTarget.godown_id && productId === editTarget.product_id
+    && (ownerId || null) === (editTarget.party_id ?? null)
+    ? summaryBefore - (Number(editTarget.delta_qty) || 0)
+    : summaryBefore
   const afterNum = Number(after)
   const hasAfter = after !== "" && Number.isFinite(afterNum)
   const diff = hasAfter ? afterNum - before : 0
@@ -90,6 +112,27 @@ export function InventoryAdjustmentDialog({
     guard.current = true
     setPending(true)
     try {
+      if (editTarget) {
+        const edited = await editAdjustment(editTarget.id, {
+          godownId, productId, quantityAfterKg: afterNum,
+          reason: reason.trim(), approver: approver.trim(), partyId: ownerId || undefined,
+        }, submissionToken(tokenRef, "adjustment-edit"))
+        if (!edited.success || !(edited.data as any)?.id) {
+          setError(edited.error ?? "Could not edit the adjustment.")
+          return
+        }
+        if (editTarget.status === "draft") {
+          const posted = await postAdjustment((edited.data as any).id, postToken("adjustment:post", (edited.data as any).id))
+          if (!posted.success) {
+            setError(posted.error ?? "Adjustment updated as draft but could not post.")
+            return
+          }
+        }
+        resetSubmissionToken(tokenRef)
+        onPosted(`Adjustment ${editTarget.adjustment_no} edited — stock is now ${formatWeight(afterNum)}, approved by ${approver.trim()}.`)
+        onClose()
+        return
+      }
       const created = await createAdjustment({
         godownId,
         productId,
@@ -98,6 +141,7 @@ export function InventoryAdjustmentDialog({
         reason: reason.trim(),
         approver: approver.trim(),
         partyId: ownerId || undefined,
+        clientToken: submissionToken(tokenRef, "adjustment-create"),
       })
       if (!created.success || !(created.data as any)?.id) {
         setError(created.error ?? "Could not create the adjustment.")
@@ -111,6 +155,7 @@ export function InventoryAdjustmentDialog({
         setError(posted.error ?? "Could not post the adjustment.")
         return
       }
+      resetSubmissionToken(tokenRef)
       onPosted(
         `Stock adjustment posted: ${formatWeight(before)} → ${formatWeight(afterNum)}, approved by ${approver.trim()}.`,
       )
@@ -126,7 +171,7 @@ export function InventoryAdjustmentDialog({
     <Modal
       open={open}
       onClose={onClose}
-      title="Correct stock"
+      title={editTarget ? `Edit adjustment ${editTarget.adjustment_no ?? ""}`.trim() : "Correct stock"}
       description="Set the counted quantity for one godown and product. The difference is posted as an adjustment."
     >
       <form onSubmit={handleSubmit} className="space-y-4 text-xs">
@@ -238,7 +283,7 @@ export function InventoryAdjustmentDialog({
           </button>
           <button type="submit" disabled={pending} className={primaryButtonClass}>
             {pending ? <SubmitSpinner /> : <CheckCircle2 className="h-4 w-4" />}
-            <span>{pending ? "Posting…" : "Post Adjustment"}</span>
+            <span>{pending ? "Posting…" : editTarget ? "Save Edit" : "Post Adjustment"}</span>
           </button>
         </div>
       </form>

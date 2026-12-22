@@ -16,8 +16,8 @@
  */
 import * as React from "react"
 import { CheckCircle2 } from "lucide-react"
-import { postToken } from "@/lib/idempotency"
-import { createJobDraft, postJob, updateJobDraft } from "@/app/actions/machinery"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
+import { createJobDraft, postJob, updateJobDraft, editJob } from "@/app/actions/machinery"
 import {
   listMachines,
   listParties,
@@ -98,7 +98,7 @@ export function MachineryJobDialog({
   onDraftSaved: (notice: string) => void
   /** Called when a draft was created but posting failed, so the page reloads and the draft shows in the list. */
   onRefresh: () => void
-  /** When set, the dialog edits this draft in place instead of creating. */
+  /** When set, edits this job: draft in place, posted via reverse + corrected repost. */
   editDraft?: any | null
 }) {
   const [machines, setMachines] = React.useState<Machine[]>(machinesProp)
@@ -122,12 +122,15 @@ export function MachineryJobDialog({
   const [showConfirm, setShowConfirm] = React.useState(false)
   const [draftJob, setDraftJob] = React.useState<any | null>(null)
   const jobGuard = React.useRef(false)
+  const tokenRef = React.useRef<string | null>(null)
+  const isPostedEdit = editDraft?.status === "posted"
 
   // Fresh create on every open, with the same first-item defaults the
   // old page effect applied (first machine / customer / godown /
   // product). Closing without saving discards edits.
   React.useEffect(() => {
     if (!open) return
+    resetSubmissionToken(tokenRef)
     if (editDraft) {
       setMachines(machinesProp)
       setCustomers(customersProp)
@@ -257,6 +260,7 @@ export function MachineryJobDialog({
       bags: bagCount > 0 ? bagCount : undefined,
       maundKg: maundKg > 0 ? maundKg : undefined,
       rateBasis, rate, isCustomerOwned,
+      date: editDraft?.date ?? undefined, notes: editDraft?.notes ?? undefined, operatorName: editDraft?.operator_name ?? undefined,
     }
   }
 
@@ -329,11 +333,12 @@ export function MachineryJobDialog({
         onClose()
         return
       }
-      const created = await createJobDraft(jobDraftPayload())
+      const created = await createJobDraft({ ...jobDraftPayload(), clientToken: submissionToken(tokenRef, "machinery-create") })
       if (!created.success || !(created.data as any)?.id) {
         setError(created.error ?? "Could not save the job draft.")
         return
       }
+      resetSubmissionToken(tokenRef)
       onDraftSaved(`${(created.data as any)?.job_no ?? "Job"} saved as draft — post it from the list below.`)
       onClose()
     } finally {
@@ -347,6 +352,20 @@ export function MachineryJobDialog({
     setIsPending(true)
     try {
       let created: { success: boolean; data?: any; error?: string }
+      if (isPostedEdit) {
+        const edited = await editJob(editDraft.id, jobDraftPayload(), submissionToken(tokenRef, "machinery-edit"))
+        if (!edited.success || !(edited.data as any)?.id) {
+          setError(edited.error ?? "Could not edit the job.")
+          setShowConfirm(false)
+          return
+        }
+        resetSubmissionToken(tokenRef)
+        const row: any = edited.data
+        setShowConfirm(false)
+        onClose()
+        onPosted(`${editDraft.job_no} edited — original reversed, corrected job ${row.job_no ?? ""} posted, service charge ${formatCurrency(row.service_charge ?? serviceCharge)}.`, row.id)
+        return
+      }
       if (editDraft) {
         const updated = await updateJobDraft(editDraft.id, jobDraftPayload())
         if (!updated.success) {
@@ -356,7 +375,7 @@ export function MachineryJobDialog({
         }
         created = { success: true, data: { id: editDraft.id, job_no: editDraft.job_no } }
       } else {
-        created = await createJobDraft(jobDraftPayload())
+        created = await createJobDraft({ ...jobDraftPayload(), clientToken: submissionToken(tokenRef, "machinery-create") })
         if (!created.success || !(created.data as any)?.id) {
           setError(created.error ?? "Could not create the machinery job draft.")
           setShowConfirm(false)
@@ -372,6 +391,7 @@ export function MachineryJobDialog({
         onRefresh()
         return
       }
+      resetSubmissionToken(tokenRef)
       const row: any = posted.data ?? created.data
       const notice = `${row.job_no ?? draftJob.job_no} recorded — service charge ${formatCurrency(row.service_charge ?? draftJob.service_charge)} (${draftJob.rate_basis.replace("_", " ")}). Customer-owned stock is not counted as company inventory.`
       onClose()
@@ -645,6 +665,7 @@ export function MachineryJobDialog({
             <button type="button" onClick={onClose} className={secondaryButtonClass}>
               Cancel
             </button>
+            {!isPostedEdit && (
             <button
               type="button"
               onClick={handleSaveJobDraft}
@@ -653,18 +674,19 @@ export function MachineryJobDialog({
             >
               <span>{isPending ? "Saving…" : editDraft ? "Save changes" : "Save as draft"}</span>
             </button>
+            )}
             <button type="submit" disabled={isPending} className={primaryButtonClass}>
               {isPending ? <SubmitSpinner /> : <CheckCircle2 className="h-4 w-4" />}
-              <span>{isPending ? "Saving…" : "Save & Record Service Job"}</span>
+              <span>{isPending ? "Saving…" : isPostedEdit ? "Save Edit & Repost" : "Save & Record Service Job"}</span>
             </button>
           </div>
         </form>
       </Modal>
       <ConfirmDialog
         open={showConfirm}
-        title="Record this machinery job?"
+        title={isPostedEdit ? "Save this job edit?" : "Record this machinery job?"}
         description={draftJob ? `${draftJob.job_no} for ${draftJob.customer_name || "the customer"}: ${formatWeight(draftJob.input_weight_kg)} in, ${formatWeight(draftJob.output_weight_kg)} of ${draftJob.output_product_name || "output"} out, service charge ${formatCurrency(draftJob.service_charge)}. ${draftJob.is_customer_owned ? "The grain is customer-owned, so company stock is untouched." : "Company-owned input stock is used."}` : ""}
-        confirmLabel="Save & Record Service Job"
+        confirmLabel={isPostedEdit ? "Save Edit & Repost" : "Save & Record Service Job"}
         pending={isPending}
         onConfirm={handleConfirmJob}
         onCancel={() => { setShowConfirm(false); setDraftJob(null) }}

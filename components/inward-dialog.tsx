@@ -13,7 +13,7 @@
  */
 import * as React from "react"
 import { Plus, CheckCircle2, Trash2 } from "lucide-react"
-import { postToken } from "@/lib/idempotency"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 import { createInwardDraft, postInward, getInward, updateInwardDraft } from "@/app/actions/inward"
 import { listGodowns, listProducts, listParties, createParty, createGodown, createProduct } from "@/app/actions/masters"
 import { InlineAdd, PARTY_FIELDS, GODOWN_FIELDS, PRODUCT_FIELDS } from "@/components/print/inline-add"
@@ -81,6 +81,8 @@ export function InwardDialog({
   const [showPostConfirm, setShowPostConfirm] = React.useState(false)
   const [draftVoucher, setDraftVoucher] = React.useState<IncomingGoodsVoucher | null>(null)
   const postGuard = React.useRef(false)
+  // Duplicate guard for draft creation (see gate-pass dialog).
+  const createTokenRef = React.useRef<string | null>(null)
   // Ref guard so a fast double/triple-click on Save-as-draft cannot
   // create duplicate vouchers before React re-renders the disabled state.
   const saveGuard = React.useRef(false)
@@ -251,12 +253,13 @@ export function InwardDialog({
         onClose()
         return
       }
-      const created = await createInwardDraft(draftPayload())
+      const created = await createInwardDraft({ ...draftPayload(), clientToken: submissionToken(createTokenRef, "inward-draft") })
       if (!created.success || !(created.data as any)?.id) {
         setError(created.error ?? "Could not save the draft.")
         return
       }
       const row: any = created.data
+      resetSubmissionToken(createTokenRef)
       await onSaved(`${row.voucher_no ?? "Draft"} saved as draft — stock is unchanged until it is posted.`)
       onClose()
     } finally {
@@ -342,7 +345,7 @@ export function InwardDialog({
         }
         created = { success: true, data: { id: editDraft.id, voucher_no: editDraft.voucher_no } }
       } else {
-        created = await createInwardDraft(draftPayload())
+        created = await createInwardDraft({ ...draftPayload(), clientToken: submissionToken(createTokenRef, "inward-draft") })
         if (!created.success || !(created.data as any)?.id) {
           // Close the confirm so the error is visible in the form banner
           // (it would otherwise sit behind the confirm overlay).
@@ -373,6 +376,7 @@ export function InwardDialog({
       })
       setShowPostConfirm(false)
       setDraftVoucher(null)
+      resetSubmissionToken(createTokenRef)
       await onSaved(notice, warns || undefined)
       onClose()
     } finally {

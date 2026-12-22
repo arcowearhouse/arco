@@ -22,8 +22,8 @@
 import Link from "next/link"
 import * as React from "react"
 import { CheckCircle2, ChevronRight } from "lucide-react"
-import { postToken } from "@/lib/idempotency"
-import { createBatchDraft, postBatch, updateBatchDraft } from "@/app/actions/production"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
+import { createBatchDraft, postBatch, updateBatchDraft, editBatch } from "@/app/actions/production"
 import { listGodowns, listProducts, listMachines, listParties, createParty, createGodown, createProduct, createMachine } from "@/app/actions/masters"
 import { InlineAdd, PARTY_FIELDS, GODOWN_FIELDS, PRODUCT_FIELDS, MACHINE_FIELDS } from "@/components/print/inline-add"
 import type { ProductionBatch, Godown, Product, Machine } from "@/lib/types/database"
@@ -69,21 +69,21 @@ export function ProductionBatchDialog({
   onSaved: (notice: string) => Promise<void> | void
   /** Page shows the batch sheet for this posted batch. */
   onPrinted: (b: { id: string; batch_no: string }) => Promise<void> | void
-  /** When set, the dialog edits this draft in place instead of creating. */
+  /** When set, edits this batch: draft in place, posted via reverse + corrected repost. */
   editDraft?: any | null
 }) {
   const [machineId, setMachineId] = React.useState("")
   const [godownId, setGodownId] = React.useState("")
-  const [inputLines, setInputLines] = React.useState<{ key: number; productId: string; qty: number }[]>([{ key: 1, productId: "", qty: 0 }])
+  const [inputLines, setInputLines] = React.useState<{ key: number; productId: string; qty: number; plannedQty?: number; partyId?: string }[]>([{ key: 1, productId: "", qty: 0 }])
   const [outputProductId, setOutputProductId] = React.useState("")
   const [byProductId, setByProductId] = React.useState("")
   const [outputWeightKg, setOutputWeightKg] = React.useState<number>(0)
   const [byProductKg, setByProductKg] = React.useState<number>(0)
   const [wasteKg, setWasteKg] = React.useState<number>(0)
-  const [packagingTypeId] = React.useState("")
-  const [bagsConsumed] = React.useState<number>(0)
-  const [packingRatePerBag] = React.useState<number>(0)
-  const [damagedBags] = React.useState<number>(0)
+  const [packagingTypeId, setPackagingTypeId] = React.useState("")
+  const [bagsConsumed, setBagsConsumed] = React.useState<number>(0)
+  const [packingRatePerBag, setPackingRatePerBag] = React.useState<number>(0)
+  const [damagedBags, setDamagedBags] = React.useState<number>(0)
   const [batchCustomerId, setBatchCustomerId] = React.useState("")
   const [isCustomerOwned, setIsCustomerOwned] = React.useState(false)
   const [batchOwnerPartyId, setBatchOwnerPartyId] = React.useState("")
@@ -94,16 +94,19 @@ export function ProductionBatchDialog({
   const [showPostConfirm, setShowPostConfirm] = React.useState(false)
   const [draftBatch, setDraftBatch] = React.useState<ProductionBatch | null>(null)
   const postGuard = React.useRef(false)
+  const tokenRef = React.useRef<string | null>(null)
+  const isPostedEdit = editDraft?.status === "posted"
 
   React.useEffect(() => {
     if (!open) return
+    resetSubmissionToken(tokenRef)
     if (editDraft) {
       setMachineId(editDraft.machine_id ?? "")
       setGodownId(editDraft.godown_id ?? "")
       const draftInputs = Array.isArray(editDraft.production_batch_inputs) && editDraft.production_batch_inputs.length
         ? editDraft.production_batch_inputs
         : [{ product_id: editDraft.output_product_id ?? "", actual_qty_kg: Number(editDraft.actual_input_kg) || 0 }]
-      setInputLines(draftInputs.map((l: any, i: number) => ({ key: i + 1, productId: l.product_id ?? "", qty: Number(l.actual_qty_kg) || 0 })))
+      setInputLines(draftInputs.map((l: any, i: number) => ({ key: i + 1, productId: l.product_id ?? "", qty: Number(l.actual_qty_kg) || 0, plannedQty: Number(l.planned_qty_kg) || 0, partyId: l.party_id ?? undefined })))
       setOutputProductId(editDraft.output_product_id ?? "")
       setByProductId(editDraft.byproduct_product_id ?? "")
       setOutputWeightKg(Number(editDraft.actual_output_kg) || 0)
@@ -113,6 +116,10 @@ export function ProductionBatchDialog({
       setIsCustomerOwned(!!editDraft.is_customer_owned)
       setBatchOwnerPartyId(editDraft.owner_party_id ?? "")
       setVarianceReason(editDraft.variance_reason ?? "")
+      setPackagingTypeId(editDraft.packaging_type_id ?? "")
+      setBagsConsumed(Number(editDraft.bags_consumed) || 0)
+      setPackingRatePerBag(Number(editDraft.packing_rate_per_bag) || 0)
+      setDamagedBags(Number(editDraft.damaged_bags) || 0)
       setError("")
       setBatchFieldErr("")
       setIsPending(false)
@@ -135,6 +142,10 @@ export function ProductionBatchDialog({
     setIsCustomerOwned(false)
     setBatchOwnerPartyId("")
     setVarianceReason("")
+    setPackagingTypeId("")
+    setBagsConsumed(0)
+    setPackingRatePerBag(0)
+    setDamagedBags(0)
     setError("")
     setBatchFieldErr("")
     setIsPending(false)
@@ -151,10 +162,23 @@ export function ProductionBatchDialog({
   const totalInputKg = inputLines.reduce((s, l) => s + (Number(l.qty) || 0), 0)
   const calculatedYield = totalInputKg > 0 ? Math.round((outputWeightKg / totalInputKg) * 100) : 0
   const effectiveOwnerPartyId = isCustomerOwned ? (batchOwnerPartyId || batchCustomerId || null) : null
-  const stockForProduct = (productId: string) =>
-    summaryRows
+  const stockForProduct = (productId: string) => {
+    const base = summaryRows
       .filter((r) => r.product_id === productId && r.godown_id === godownId && (r.party_id ?? null) === effectiveOwnerPartyId)
       .reduce((a, r) => a + (Number(r.balance_kg) || 0), 0)
+    if (!isPostedEdit || godownId !== editDraft.godown_id) return base
+    // Reversing the original restores its inputs and takes back its
+    // outputs; credit/debit this pool accordingly.
+    const oldOwner = editDraft.is_customer_owned ? (editDraft.owner_party_id ?? null) : null
+    let credit = 0
+    for (const i of editDraft.production_batch_inputs ?? []) {
+      if (i.product_id === productId && (i.party_id ?? null) === effectiveOwnerPartyId) credit += Number(i.actual_qty_kg) || 0
+    }
+    for (const o of editDraft.production_batch_outputs ?? []) {
+      if (o.product_id === productId && oldOwner === effectiveOwnerPartyId) credit -= Number(o.qty_kg) || 0
+    }
+    return base + credit
+  }
 
 
   const validateBatchForm = (): { field: string; message: string } | null => {
@@ -187,8 +211,13 @@ export function ProductionBatchDialog({
   const batchDraftPayload = () => ({
     machineId,
     godownId,
-    plannedSizeKg: totalInputKg,
-    inputs: inputLines.map((l) => ({ productId: l.productId, actualQtyKg: Number(l.qty) || 0 })),
+    plannedSizeKg: editDraft ? (Number(editDraft.planned_size_kg) || totalInputKg) : totalInputKg,
+    recipeId: editDraft?.recipe_id ?? undefined,
+    date: editDraft?.date ?? undefined,
+    notes: editDraft?.notes ?? undefined,
+    orderRef: editDraft?.order_ref ?? undefined,
+    operatorName: editDraft?.operator_name ?? undefined,
+    inputs: inputLines.map((l) => ({ productId: l.productId, actualQtyKg: Number(l.qty) || 0, plannedQtyKg: l.plannedQty ?? (Number(l.qty) || 0), partyId: l.partyId })),
     outputProductId,
     actualOutputKg: outputWeightKg,
     byproductProductId: byProductId || undefined,
@@ -260,11 +289,12 @@ export function ProductionBatchDialog({
         onClose()
         return
       }
-      const created = await createBatchDraft(batchDraftPayload())
+      const created = await createBatchDraft({ ...batchDraftPayload(), clientToken: submissionToken(tokenRef, "batch-create") })
       if (!created.success || !(created.data as any)?.id) {
         setError(created.error ?? "Could not save the batch draft.")
         return
       }
+      resetSubmissionToken(tokenRef)
       await onSaved(`${(created.data as any)?.batch_no ?? "Batch"} saved as draft — post it from the list below.`)
       onClose()
     } finally {
@@ -278,6 +308,22 @@ export function ProductionBatchDialog({
     setIsPending(true)
     try {
       let created: { success: boolean; data?: any; error?: string }
+      if (isPostedEdit) {
+        const edited = await editBatch(editDraft.id, batchDraftPayload(), submissionToken(tokenRef, "batch-edit"))
+        if (!edited.success || !(edited.data as any)?.id) {
+          setShowPostConfirm(false)
+          setError(edited.error ?? "Could not edit the batch.")
+          return
+        }
+        resetSubmissionToken(tokenRef)
+        const row: any = edited.data
+        setShowPostConfirm(false)
+        setDraftBatch(null)
+        await onSaved(`${editDraft.batch_no} edited — original reversed, corrected batch ${row.batch_no ?? ""} posted.`)
+        onClose()
+        await onPrinted({ id: row.id, batch_no: row.batch_no })
+        return
+      }
       if (editDraft) {
         const updated = await updateBatchDraft(editDraft.id, batchDraftPayload())
         if (!updated.success) {
@@ -287,7 +333,7 @@ export function ProductionBatchDialog({
         }
         created = { success: true, data: { id: editDraft.id, batch_no: editDraft.batch_no } }
       } else {
-        created = await createBatchDraft(batchDraftPayload())
+        created = await createBatchDraft({ ...batchDraftPayload(), clientToken: submissionToken(tokenRef, "batch-create") })
         if (!created.success || !(created.data as any)?.id) {
           // Close the confirm so the error is visible in the form banner
           // (it would otherwise sit behind the confirm overlay).
@@ -302,6 +348,7 @@ export function ProductionBatchDialog({
         setError(posted.error ?? "Could not post the batch. The draft is kept below — post it again or delete it.")
         return
       }
+      resetSubmissionToken(tokenRef)
       const row: any = posted.data ?? created.data
       const notice = `${row.batch_no ?? draftBatch.batch_no} posted — ${formatWeight(row.actual_input_kg ?? draftBatch.actual_input_kg)} input deducted, ${formatWeight(row.actual_output_kg ?? draftBatch.actual_output_kg)} output added at ${row.yield_pct ?? draftBatch.yield_pct}% yield.`
       setShowPostConfirm(false)
@@ -545,21 +592,23 @@ export function ProductionBatchDialog({
 
           <div className="flex items-center justify-end gap-3 pt-2">
             <button type="button" onClick={() => { onClose(); setBatchFieldErr("") }} className={secondaryButtonClass}>Cancel</button>
+            {!isPostedEdit && (
             <button type="button" onClick={handleSaveBatchDraft} disabled={isPending} className="px-4 py-2 rounded-lg bg-background border border-border text-foreground text-xs font-bold cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed">
               <span>{isPending ? "Saving…" : editDraft ? "Save changes" : "Save as draft"}</span>
             </button>
+            )}
             <button type="submit" disabled={isPending} className={primaryButtonClass}>
               {isPending ? <SubmitSpinner /> : <CheckCircle2 className="h-4 w-4" />}
-              <span>{isPending ? "Posting…" : "Post Batch Run & Update Ledgers"}</span>
+              <span>{isPending ? "Posting…" : isPostedEdit ? "Save Edit & Repost" : "Post Batch Run & Update Ledgers"}</span>
             </button>
           </div>
         </form>
       </Modal>
       <ConfirmDialog
         open={showPostConfirm}
-        title="Post this production batch?"
+        title={isPostedEdit ? "Save this batch edit?" : "Post this production batch?"}
         description={draftBatch ? `${draftBatch.batch_no} will deduct ${formatWeight(draftBatch.actual_input_kg)} of input, add ${formatWeight(draftBatch.actual_output_kg)} of graded output (${draftBatch.yield_pct}% yield) and ${formatWeight(draftBatch.byproduct_kg)} of by-product. A posted batch can only be changed by reversal.` : ""}
-        confirmLabel="Post Batch Run & Update Ledgers"
+        confirmLabel={isPostedEdit ? "Save Edit & Repost" : "Post Batch Run & Update Ledgers"}
         pending={isPending}
         onConfirm={handleConfirmPost}
         onCancel={() => { setShowPostConfirm(false); setDraftBatch(null) }}

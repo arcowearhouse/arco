@@ -31,6 +31,7 @@ import {
   BookOpen,
   Handshake,
   MessageSquare,
+  Pencil,
   Plus,
   Trash2,
 } from "lucide-react"
@@ -38,6 +39,7 @@ import { cn } from "@/lib/utils"
 import {
   deleteChatSession,
   getChatSessions,
+  renameChatSession,
   type ChatSession,
 } from "@/lib/ai/chat-storage"
 import { type AppRole } from "@/app/actions/auth"
@@ -127,6 +129,8 @@ export function AppSidebar({
   const isChatRoute = pathname === "/chat"
   const [isOpenMobile, setIsOpenMobile] = React.useState(false)
   const [chatSessions, setChatSessions] = React.useState<ChatSession[]>([])
+  const [renamingId, setRenamingId] = React.useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = React.useState("")
 
   // Freshness: load on mount and re-read whenever the route or the
   // ?session= param changes. A separate mount-only listener re-reads
@@ -172,6 +176,15 @@ export function AppSidebar({
       setIsOpenMobile(false)
     },
     [activeSessionId, router]
+  )
+  const handleRenameChat = React.useCallback(
+    (id: string) => {
+      if (renameDraft.trim() && renameChatSession(id, renameDraft)) {
+        setChatSessions(getChatSessions())
+      }
+      setRenamingId(null)
+    },
+    [renameDraft]
   )
   // Desktop collapse state, persisted per browser. Read on mount only
   // (not in the initializer) so server and client render the same
@@ -427,6 +440,42 @@ export function AppSidebar({
                                     {session.title || "Untitled Session"}
                                   </span>
                                 </button>
+                                {renamingId === session.id ? (
+                                  <span className="flex min-w-0 flex-1 items-center gap-1">
+                                    <input
+                                      value={renameDraft}
+                                      onChange={(e) => setRenameDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter") handleRenameChat(session.id)
+                                        if (e.key === "Escape") setRenamingId(null)
+                                      }}
+                                      aria-label="Chat title"
+                                      autoFocus
+                                      className="min-w-0 flex-1 px-2 py-1 rounded bg-background border border-border text-xs text-foreground"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRenameChat(session.id)}
+                                      disabled={!renameDraft.trim()}
+                                      className="px-2 py-1 rounded bg-emerald-600 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                                    >
+                                      Save
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRenamingId(session.id)
+                                      setRenameDraft(session.title || "")
+                                    }}
+                                    title="Rename chat"
+                                    aria-label={`Rename ${session.title || "Untitled Session"}`}
+                                    className="opacity-100 md:opacity-0 md:group-hover:opacity-100 hover:text-foreground p-0.5 rounded transition-opacity shrink-0"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteChat(session.id)}

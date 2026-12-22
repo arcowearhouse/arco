@@ -15,8 +15,8 @@
  */
 import * as React from "react"
 import { ArrowRightLeft, CheckCircle2 } from "lucide-react"
-import { createTransfer, postTransfer } from "@/app/actions/inventory"
-import { postToken } from "@/lib/idempotency"
+import { createTransfer, postTransfer, editTransfer } from "@/app/actions/inventory"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 import type { Godown, Party, Product } from "@/lib/types/database"
 import { formatWeight } from "@/lib/utils"
 import { SubmitSpinner } from "@/components/erp-ui"
@@ -45,6 +45,7 @@ export function InventoryTransferDialog({
   parties,
   summary,
   onPosted,
+  editTarget,
 }: {
   open: boolean
   onClose: () => void
@@ -53,6 +54,8 @@ export function InventoryTransferDialog({
   parties: Party[]
   summary: StockSummaryRow[]
   onPosted: (notice: string) => void
+  /** When set, edits this transfer: draft in place + post, posted via reverse + corrected repost. */
+  editTarget?: any | null
 }) {
   const [fromId, setFromId] = React.useState("")
   const [toId, setToId] = React.useState("")
@@ -64,23 +67,35 @@ export function InventoryTransferDialog({
   const [pending, setPending] = React.useState(false)
   const [reviewing, setReviewing] = React.useState(false)
   const guard = React.useRef(false)
+  const tokenRef = React.useRef<string | null>(null)
 
   React.useEffect(() => {
     if (open) {
-      setFromId(godowns[0]?.id ?? "")
-      setToId(godowns[1]?.id ?? godowns[0]?.id ?? "")
-      setProductId(products[0]?.id ?? "")
-      setOwnerId("")
-      setQty("")
-      setNotes("")
+      resetSubmissionToken(tokenRef)
+      if (editTarget) {
+        setFromId(editTarget.from_godown_id ?? "")
+        setToId(editTarget.to_godown_id ?? "")
+        setProductId(editTarget.product_id ?? "")
+        setOwnerId(editTarget.party_id ?? "")
+        setQty(String(editTarget.quantity ?? ""))
+        setNotes(editTarget.reason ?? editTarget.notes ?? "")
+      } else {
+        setFromId(godowns[0]?.id ?? "")
+        setToId(godowns[1]?.id ?? godowns[0]?.id ?? "")
+        setProductId(products[0]?.id ?? "")
+        setOwnerId("")
+        setQty("")
+        setNotes("")
+      }
       setError("")
       setPending(false)
       setReviewing(false)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open ])
 
   const product = products.find((p) => p.id === productId)
-  const available = Number(
+  const summaryAvailable = Number(
     summary.find(
       (r) =>
         r.product_id === productId &&
@@ -88,6 +103,14 @@ export function InventoryTransferDialog({
         (r.party_id ?? null) === (ownerId || null),
     )?.balance_kg ?? 0,
   )
+  // Editing a posted transfer reverses it first: the original qty
+  // returns to its source pool (and leaves its destination pool), so
+  // availability here credits/debits those pools.
+  const editCredit = editTarget?.status === "posted" && productId === editTarget.product_id && (ownerId || null) === (editTarget.party_id ?? null)
+    ? (fromId === editTarget.from_godown_id ? Number(editTarget.quantity) || 0 : 0)
+      - (fromId === editTarget.to_godown_id ? Number(editTarget.quantity) || 0 : 0)
+    : 0
+  const available = summaryAvailable + editCredit
   const qtyNum = Number(qty)
   const bagKg = product?.weight_per_bag || 0
   const bags = (kg: number) =>
@@ -125,6 +148,29 @@ export function InventoryTransferDialog({
     guard.current = true
     setPending(true)
     try {
+      if (editTarget) {
+        const edited = await editTransfer(editTarget.id, {
+          fromGodownId: fromId, toGodownId: toId, productId, quantityKg: qtyNum,
+          reason: notes.trim(), notes: notes.trim(), partyId: ownerId || undefined,
+        }, submissionToken(tokenRef, "transfer-edit"))
+        if (!edited.success || !(edited.data as any)?.id) {
+          setError(edited.error ?? "Could not edit the transfer.")
+          setReviewing(false)
+          return
+        }
+        if (editTarget.status === "draft") {
+          const posted = await postTransfer((edited.data as any).id, postToken("transfer:post", (edited.data as any).id))
+          if (!posted.success) {
+            setError(posted.error ?? "Transfer updated as draft but could not post.")
+            setReviewing(false)
+            return
+          }
+        }
+        resetSubmissionToken(tokenRef)
+        onPosted(`Transfer ${editTarget.transfer_no} edited — corrected entry ${(edited.data as any)?.transfer_no ?? ""} posted. Enterprise total unchanged.`)
+        onClose()
+        return
+      }
       const created = await createTransfer({
         fromGodownId: fromId,
         toGodownId: toId,
@@ -133,6 +179,7 @@ export function InventoryTransferDialog({
         reason: notes.trim(),
         notes: notes.trim(),
         partyId: ownerId || undefined,
+        clientToken: submissionToken(tokenRef, "transfer-create"),
       })
       if (!created.success || !(created.data as any)?.id) {
         setError(created.error ?? "Could not create the transfer draft.")
@@ -148,6 +195,7 @@ export function InventoryTransferDialog({
         setReviewing(false)
         return
       }
+      resetSubmissionToken(tokenRef)
       onPosted(
         `Transfer posted — ${formatWeight(qtyNum)} moved from ${godownLabel(godowns, fromId)} to ${godownLabel(godowns, toId)}. Enterprise total unchanged.`,
       )
@@ -163,7 +211,7 @@ export function InventoryTransferDialog({
     <Modal
       open={open}
       onClose={onClose}
-      title="Move stock between godowns"
+      title={editTarget ? `Edit transfer ${editTarget.transfer_no ?? ""}`.trim() : "Move stock between godowns"}
       description="Stock leaves one godown and enters another. Total stock does not change."
     >
       {error && (
@@ -214,7 +262,7 @@ export function InventoryTransferDialog({
             </button>
             <button type="button" onClick={handleExecute} disabled={pending} className={primaryButtonClass}>
               {pending ? <SubmitSpinner /> : <CheckCircle2 className="h-4 w-4" />}
-              <span>{pending ? "Executing…" : "Execute Transfer"}</span>
+              <span>{pending ? "Executing…" : editTarget ? "Save Edit" : "Execute Transfer"}</span>
             </button>
           </div>
         </div>

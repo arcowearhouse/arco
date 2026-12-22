@@ -6,14 +6,13 @@
  * Replaces the processing-type slot in Masters' generic "Add a
  * master record" form, where the kind select had to be switched to
  * "Processing type" before the single name field meant anything.
- * There is deliberately no edit here: no updateProcessingType
- * action exists, and the old table never offered an Edit button
- * for processing types — only Deactivate / Reactivate, which stay
- * on the row. Names are unique (DB constraint), so a duplicate
- * name is caught here instead of only by the server.
+ * Edit renames the type (updateProcessingType); entries that stored
+ * the old name as free text keep it. Names are unique (DB
+ * constraint), so a duplicate name is caught here instead of only
+ * by the server.
  */
 import * as React from "react"
-import { createProcessingType } from "@/app/actions/processing-types"
+import { createProcessingType, updateProcessingType } from "@/app/actions/processing-types"
 import { SubmitSpinner } from "@/components/erp-ui"
 import {
   Field,
@@ -33,43 +32,51 @@ export function ProcessingTypeFormDialog({
   onClose,
   processingTypes,
   onSaved,
+  processingType,
 }: {
   open: boolean
   onClose: () => void
   processingTypes: ProcessingTypeRow[]
   onSaved: (notice: string) => void
+  /** null/undefined = creating; a row = editing (rename). */
+  processingType?: ProcessingTypeRow | null
 }) {
   const [name, setName] = React.useState("")
   const [error, setError] = React.useState("")
   const [pending, setPending] = React.useState(false)
 
+  const guard = React.useRef(false)
   React.useEffect(() => {
     if (open) {
-      setName("")
+      setName(processingType?.name ?? "")
       setError("")
       setPending(false)
     }
-  }, [open])
+  }, [open, processingType])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (pending) return
+    if (pending || guard.current) return
     if (!name.trim()) return setError("Name is required.")
     if (
-      processingTypes.some((t) => t.name.trim().toLowerCase() === name.trim().toLowerCase())
+      processingTypes.some((t) => t.id !== processingType?.id && t.name.trim().toLowerCase() === name.trim().toLowerCase())
     )
       return setError(`A processing type named "${name.trim()}" already exists. Pick a different name.`)
+    guard.current = true
     setPending(true)
     try {
-      const res = await createProcessingType(name.trim())
+      const res = processingType
+        ? await updateProcessingType(processingType.id, name.trim())
+        : await createProcessingType(name.trim())
       if (!res.success) {
         setError(res.error ?? "Could not save the processing type.")
         return
       }
-      onSaved(`"${name.trim()}" created.`)
+      onSaved(processingType ? `"${processingType.name}" renamed to "${name.trim()}". Old entries keep the old name.` : `"${name.trim()}" created.`)
       onClose()
     } finally {
       setPending(false)
+      guard.current = false
     }
   }
 
@@ -78,7 +85,7 @@ export function ProcessingTypeFormDialog({
     <Modal
       open={open}
       onClose={onClose}
-      title="Add processing type"
+      title={processingType ? `Edit processing type "${processingType.name}"` : "Add processing type"}
       description="When this list is empty, processing type stays a free-text field."
     >
       <form onSubmit={handleSubmit} className="space-y-4 text-xs">
@@ -102,7 +109,7 @@ export function ProcessingTypeFormDialog({
           </button>
           <button type="submit" disabled={pending} className={primaryButtonClass}>
             {pending ? <SubmitSpinner /> : null}
-            <span>{pending ? "Saving…" : "Create processing type"}</span>
+            <span>{pending ? "Saving…" : processingType ? "Save changes" : "Create processing type"}</span>
           </button>
         </div>
       </form>

@@ -13,7 +13,7 @@
  */
 import * as React from "react"
 import { Plus, CheckCircle2, Trash2 } from "lucide-react"
-import { postToken } from "@/lib/idempotency"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 import { createGatePassDraft, postGatePass, getGatePass, updateGatePassDraft } from "@/app/actions/gatepass"
 import { listGodowns, listProducts, listParties, createParty, createGodown, createProduct } from "@/app/actions/masters"
 import { InlineAdd, PARTY_FIELDS, GODOWN_FIELDS, PRODUCT_FIELDS } from "@/components/print/inline-add"
@@ -88,6 +88,7 @@ export function GatePassDialog({
   editDraft?: {
     id: string
     pass_no?: string
+    status?: string
     customer_id: string
     godown_id: string
     destination?: string | null
@@ -122,6 +123,9 @@ export function GatePassDialog({
   // second one — with a manual Gate Pass No the second create would
   // also fail as "already used" by the user's own failed attempt.
   const createdDraftIdRef = React.useRef<string | null>(null)
+  // Duplicate guard for draft creation: one token per submission, so a
+  // double-click / retry replays the created draft server-side.
+  const createTokenRef = React.useRef<string | null>(null)
 
   React.useEffect(() => {
     if (!open) return
@@ -284,15 +288,18 @@ export function GatePassDialog({
           setError(updated.error ?? "Could not save the gate pass changes.")
           return
         }
-        await onSaved(`${(updated.data as any)?.pass_no || gatePassNo.trim() || editDraft.pass_no || "Gate pass"} updated — still a draft, nothing has been deducted yet.`)
+        await onSaved(editDraft.status === "awaiting_approval"
+          ? `${(updated.data as any)?.pass_no || gatePassNo.trim() || editDraft.pass_no || "Gate pass"} updated — still awaiting approval, nothing has been deducted yet.`
+          : `${(updated.data as any)?.pass_no || gatePassNo.trim() || editDraft.pass_no || "Gate pass"} updated — still a draft, nothing has been deducted yet.`)
         onClose()
         return
       }
-      const created = await createGatePassDraft(draftPayload())
+      const created = await createGatePassDraft({ ...draftPayload(), clientToken: submissionToken(createTokenRef, "gatepass-draft") })
       if (!created.success || !(created.data as any)?.id) {
         setError(created.error ?? "Could not save the gate pass draft.")
         return
       }
+      resetSubmissionToken(createTokenRef)
       await onSaved(`${(created.data as any).pass_no ?? "Gate pass"} saved as a draft — nothing has been deducted yet. Post it from the register when ready.`)
       onClose()
     } finally {
@@ -324,7 +331,7 @@ export function GatePassDialog({
         }
         created = { success: true, data: { id: editDraft.id, pass_no: gatePassNo.trim() || editDraft.pass_no } }
       } else {
-        created = await createGatePassDraft(draftPayload())
+        created = await createGatePassDraft({ ...draftPayload(), clientToken: submissionToken(createTokenRef, "gatepass-draft") })
         if (!created.success || !(created.data as any)?.id) {
           // Close the confirm so the error is visible in the form banner
           // (it would otherwise sit behind the confirm overlay).
@@ -361,6 +368,7 @@ export function GatePassDialog({
       }
       setShowPostConfirm(false)
       setDraftPass(null)
+      resetSubmissionToken(createTokenRef)
       await onSaved(notice)
       onClose()
     } finally {
@@ -526,10 +534,12 @@ export function GatePassDialog({
               {isSavingDraft ? <SubmitSpinner /> : null}
               <span>{isSavingDraft ? "Saving…" : editDraft ? "Save changes" : "Save as draft"}</span>
             </button>
+            {editDraft?.status !== "awaiting_approval" && (
             <button type="submit" disabled={isPending || isSavingDraft} className={primaryButtonClass}>
               {isPending ? <SubmitSpinner /> : <CheckCircle2 className="h-4 w-4" />}
               <span>{isPending ? "Authorizing…" : "Authorize & Deduct Stock"}</span>
             </button>
+            )}
           </div>
         </form>
       </Modal>

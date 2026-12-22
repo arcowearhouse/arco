@@ -8,7 +8,7 @@ import {
   DollarSign,
   UserCheck,
 } from "lucide-react"
-import { markAttendance, correctAttendance, listAttendance, listPayroll, approvePayroll, getUnpaidSalaries, getAttendanceSummary, listAdvances, getPayrollRegister, listPayrollPayments, getPayrollEstimate, getEmployeesInitData } from "@/app/actions/payroll"
+import { markAttendance, correctAttendance, deleteAttendance, listAttendance, listPayroll, approvePayroll, getUnpaidSalaries, getAttendanceSummary, listAdvances, getPayrollRegister, listPayrollPayments, getPayrollEstimate, getEmployeesInitData, deleteAdvance, deletePayrollPeriod, deletePayrollPayment, deleteEmployeeHard, reversePayroll } from "@/app/actions/payroll"
 import { listEmployees, deactivateEmployee, reactivateEmployee } from "@/app/actions/masters"
 import { listCashAccounts } from "@/app/actions/finance"
 import { Employee, AttendanceStatus } from "@/lib/types/database"
@@ -37,6 +37,9 @@ const PayrollAdjustDialog = dynamic(() => import("@/components/payroll-adjust-di
 const PayrollReverseDialog = dynamic(() => import("@/components/payroll-reverse-dialog").then((m) => m.PayrollReverseDialog))
 const AdvanceDialog = dynamic(() => import("@/components/advance-dialog").then((m) => m.AdvanceDialog))
 const PayrollRulesDialog = dynamic(() => import("@/components/payroll-rules-dialog").then((m) => m.PayrollRulesDialog))
+const AdvanceEditDialog = dynamic(() => import("@/components/payroll-edit-dialogs").then((m) => m.AdvanceEditDialog))
+const PayrollPeriodEditDialog = dynamic(() => import("@/components/payroll-edit-dialogs").then((m) => m.PayrollPeriodEditDialog))
+const PayrollPaymentEditDialog = dynamic(() => import("@/components/payroll-edit-dialogs").then((m) => m.PayrollPaymentEditDialog))
 import { PrintButton } from "@/components/print/print-button"
 
 const ALL_STATUSES: AttendanceStatus[] = ["present", "half_day", "leave", "absent", "holiday"]
@@ -67,8 +70,10 @@ const AttendanceRow = React.memo(function AttendanceRow(props: {
   overtime: number
   onStatus: (empId: string, status: AttendanceStatus) => void
   onOvertime: (empId: string, value: number) => void
+  hasSavedMark?: boolean
+  onDeleteMark?: (emp: Employee) => void
 }) {
-  const { emp, currentStatus, overtime, onStatus, onOvertime } = props
+  const { emp, currentStatus, overtime, onStatus, onOvertime, hasSavedMark, onDeleteMark } = props
   return (
     <tr className="hover:bg-muted transition-colors">
       <td className="py-3 font-mono font-bold text-muted-foreground">{emp.code}</td>
@@ -105,6 +110,12 @@ const AttendanceRow = React.memo(function AttendanceRow(props: {
           onChange={(e) => onOvertime(emp.id, Number(e.target.value))}
           className="w-20 px-2 py-1.5 rounded-lg bg-background border border-border text-foreground font-mono text-center"
         />
+        {hasSavedMark && onDeleteMark && (
+          <button type="button" onClick={() => onDeleteMark(emp)}
+            className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">
+            Delete
+          </button>
+        )}
       </td>
     </tr>
   )
@@ -227,6 +238,86 @@ export function EmployeesClient(props: {
   const [advDialogOpen, setAdvDialogOpen] = React.useState(false)
   const [rulesDialogOpen, setRulesDialogOpen] = React.useState(false)
   const saveGuard = React.useRef(false)
+  // Per-row Edit/Delete (Group C): edit dialogs + one reason-confirm.
+  const [editAdvance, setEditAdvance] = React.useState<any | null>(null)
+  const [editPeriod, setEditPeriod] = React.useState<any | null>(null)
+  const [editPayment, setEditPayment] = React.useState<{ payment: any; period: any | null } | null>(null)
+  const [confirmAction, setConfirmAction] = React.useState<{
+    title: string
+    description: string
+    confirmLabel: string
+    needsReason?: boolean
+    run: (reason: string) => Promise<string>
+  } | null>(null)
+  const [confirmReason, setConfirmReason] = React.useState("")
+  const [confirmPending, setConfirmPending] = React.useState(false)
+  const askConfirm = (action: NonNullable<typeof confirmAction>) => {
+    setConfirmReason("")
+    setConfirmAction(action)
+  }
+  const runConfirm = async () => {
+    if (!confirmAction || confirmPending) return
+    if (confirmAction.needsReason && !confirmReason.trim()) {
+      setFormError("A reason is required for this action.")
+      return
+    }
+    setConfirmPending(true)
+    try {
+      const notice = await confirmAction.run(confirmReason.trim())
+      setFormNotice(notice)
+      setConfirmAction(null)
+      setLedgerPayments({})
+      await loadData()
+      await loadDirectory()
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Action failed.")
+    } finally {
+      setConfirmPending(false)
+    }
+  }
+  const periodActions = (period: any) => (
+    <>
+      <button type="button" onClick={() => setEditPeriod(period)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+      <button type="button" onClick={() => askConfirm({
+        title: `Delete payroll for ${employeeName(period.employee_id)} (${period.month}/${period.year})?`,
+        description: "The period row is removed and any advance recovery is given back. Payments block the delete — delete them first, or reverse the payroll instead.",
+        confirmLabel: "Delete payroll",
+        run: async (reason) => {
+          const res = await deletePayrollPeriod(period.id, reason || undefined)
+          if (!res.success) throw new Error(res.error ?? "Could not delete payroll.")
+          return "Payroll deleted — advance recovery restored."
+        },
+      })} className="ml-1 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+      {period.status !== "reversed" && (
+        <button type="button" onClick={() => askConfirm({
+          title: `Reverse payroll for ${employeeName(period.employee_id)} (${period.month}/${period.year})?`,
+          description: "Payments are unwound (cash mirrored back, rows removed) and advance recovery is restored. A reason is required.",
+          confirmLabel: "Reverse payroll",
+          needsReason: true,
+          run: async (reason) => {
+            const res = await reversePayroll(period.id, reason)
+            if (!res.success) throw new Error(res.error ?? "Could not reverse payroll.")
+            return "Payroll reversed — payments and advances unwound."
+          },
+        })} className="ml-1 px-2 py-0.5 rounded-md hover:bg-amber-500/10 text-amber-700 dark:text-amber-400 text-[11px] font-semibold cursor-pointer">Reverse</button>
+      )}
+    </>
+  )
+  const paymentActions = (payment: any, period: any | null) => (
+    <>
+      <button type="button" onClick={() => setEditPayment({ payment, period })} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+      <button type="button" onClick={() => askConfirm({
+        title: `Delete this payroll payment of ${formatCurrency(Number(payment.amount || 0))}?`,
+        description: "Cash is mirrored back and the period balance re-opens. A paid period becomes partially paid / approved again.",
+        confirmLabel: "Delete payment",
+        run: async (reason) => {
+          const res = await deletePayrollPayment(payment.id, reason || undefined)
+          if (!res.success) throw new Error(res.error ?? "Could not delete payment.")
+          return "Payment deleted — cash and balance corrected."
+        },
+      })} className="ml-1 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+    </>
+  )
 
   const loadData = React.useCallback(async () => {
     if (!attendanceDate) return
@@ -509,7 +600,7 @@ export function EmployeesClient(props: {
         <div className="flex items-center justify-between gap-3 mb-4">
           <div>
             <h2 className="text-sm font-bold text-foreground mb-1">Directory</h2>
-            <p className="text-xs text-muted-foreground">Staff created here appear in attendance and payroll. Deactivation is reversible — records are never deleted.</p>
+            <p className="text-xs text-muted-foreground">Staff created here appear in attendance and payroll. Deactivation is reversible; Delete is permanent and blocked while history references the employee.</p>
           </div>
           <button type="button" onClick={() => setEmpForm("new")} className="shrink-0 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">Add employee</button>
         </div>
@@ -544,7 +635,17 @@ export function EmployeesClient(props: {
                   <td className="py-3 text-center">{emp.is_active === false ? "Inactive" : "Active"}</td>
                   <td className="py-3 text-center">
                     <button type="button" onClick={() => setViewEmp(emp)} className="px-2 py-0.5 rounded-md hover:bg-muted font-semibold cursor-pointer">View</button><button type="button" onClick={() => setEmpForm(emp)} className="ml-1 px-2 py-0.5 rounded-md hover:bg-muted font-semibold cursor-pointer">Edit</button>
-                    {emp.is_active !== false ? (<button type="button" onClick={() => setDeactEmp(emp)} className="ml-1 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 font-semibold cursor-pointer">Deactivate</button>) : (<button type="button" onClick={() => handleReactivateDir(emp)} className="ml-1 px-2 py-0.5 rounded-md hover:bg-muted font-semibold cursor-pointer">Reactivate</button>)}
+                    {emp.is_active !== false ? (<button type="button" onClick={() => setDeactEmp(emp)} className="ml-1 px-2 py-0.5 rounded-md hover:bg-muted font-semibold cursor-pointer">Deactivate</button>) : (<button type="button" onClick={() => handleReactivateDir(emp)} className="ml-1 px-2 py-0.5 rounded-md hover:bg-muted font-semibold cursor-pointer">Reactivate</button>)}
+                    <button type="button" onClick={() => askConfirm({
+                      title: `Delete employee "${emp.full_name}"?`,
+                      description: "Permanent. Blocked while attendance, payroll, advances or opening balances reference them — delete those entries first, or deactivate instead.",
+                      confirmLabel: "Delete employee",
+                      run: async (reason) => {
+                        const res = await deleteEmployeeHard(emp.id, reason || undefined)
+                        if (!res.success) throw new Error(res.error ?? "Could not delete employee.")
+                        return `"${emp.full_name}" deleted.`
+                      },
+                    })} className="ml-1 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 font-semibold cursor-pointer">Delete</button>
                   </td>
                 </tr>
               ))}
@@ -622,6 +723,17 @@ export function EmployeesClient(props: {
                   overtime={overtimeState[emp.id] ?? 0}
                   onStatus={handleAttendanceStatus}
                   onOvertime={handleAttendanceOvertime}
+                  hasSavedMark={Boolean(originalAtt[emp.id])}
+                  onDeleteMark={(e) => askConfirm({
+                    title: `Delete attendance mark for ${e.full_name}?`,
+                    description: `The saved mark for ${attendanceDate} is removed. Payroll for a locked month blocks this on the server.`,
+                    confirmLabel: "Delete mark",
+                    run: async () => {
+                      const res = await deleteAttendance({ employeeId: e.id, date: attendanceDate })
+                      if (!res.success) throw new Error(res.error ?? "Could not delete attendance.")
+                      return "Attendance mark deleted."
+                    },
+                  })}
                 />
               ))}
             </tbody>
@@ -695,10 +807,10 @@ export function EmployeesClient(props: {
       {tab === "payroll" && (<div className="expensive-card p-5">
         <h2 className="text-sm font-bold text-foreground mb-1">Payroll Register — {attendanceDate ? attendanceDate.slice(0, 7) : ""}</h2>
         <p className="text-xs text-muted-foreground mb-4">Every non-reversed period for the month. Totals: gross {formatCurrency(Number(registerTotals?.gross || 0))} · net {formatCurrency(Number(registerTotals?.net || 0))} · paid {formatCurrency(Number(registerTotals?.paid || 0))} · balance {formatCurrency(Number(registerTotals?.balance || 0))}.</p>
-        <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[720px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Employee</th><th className="pb-2 text-right">Gross</th><th className="pb-2 text-right">Net payable</th><th className="pb-2 text-right">Paid</th><th className="pb-2 text-right">Balance</th><th className="pb-2 text-center">Status</th></tr></thead>
+        <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[720px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Employee</th><th className="pb-2 text-right">Gross</th><th className="pb-2 text-right">Net payable</th><th className="pb-2 text-right">Paid</th><th className="pb-2 text-right">Balance</th><th className="pb-2 text-center">Status / Actions</th></tr></thead>
           <tbody className="divide-y divide-border">
             {registerRows.length === 0 && <tr><td colSpan={6} className="py-4 text-muted-foreground">No payroll periods for this month yet.</td></tr>}
-            {registerRows.map((p: any) => (<tr key={p.id}><td className="py-2 font-semibold">{employeeNameMap.get(p.employee_id) ?? p.employee_id}</td><td className="py-2 text-right">{formatCurrency(Number(p.gross_pay || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(p.net_payable || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(p.paid_amount || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(p.balance_amount || 0))}</td><td className="py-2 text-center">{p.status}</td></tr>))}
+            {registerRows.map((p: any) => (<tr key={p.id}><td className="py-2 font-semibold">{employeeNameMap.get(p.employee_id) ?? p.employee_id}</td><td className="py-2 text-right">{formatCurrency(Number(p.gross_pay || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(p.net_payable || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(p.paid_amount || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(p.balance_amount || 0))}</td><td className="py-2 text-center">{p.status}{periodActions(p)}</td></tr>))}
             {registerRows.length > 0 && (<tr className="border-t-2 border-border font-bold"><td className="py-2">Totals</td><td className="py-2 text-right">{formatCurrency(Number(registerTotals?.gross || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(registerTotals?.net || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(registerTotals?.paid || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(registerTotals?.balance || 0))}</td><td /></tr>)}
           </tbody></table></div>
       </div>)}
@@ -710,7 +822,7 @@ export function EmployeesClient(props: {
           <p className="text-muted-foreground mb-3">Pick a period to see every payment recorded against it.</p>
           <select value={payHistoryPeriodId} onChange={(e) => setPayHistoryPeriodId(e.target.value)} className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground mb-3"><option value="">Select period</option>{allPeriods.map((p: any) => (<option key={p.id} value={p.id}>{employeeName(p.employee_id)} — {p.month}/{p.year} ({p.status})</option>))}</select>
           {payHistoryPeriodId && payHistoryRows.length === 0 && <p className="text-muted-foreground">No payments recorded for this period yet.</p>}
-          {payHistoryRows.length > 0 && (<table className="w-full text-left text-xs"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Date</th><th className="pb-2 text-right">Amount</th><th className="pb-2">Method</th><th className="pb-2">Reference</th></tr></thead><tbody className="divide-y divide-border">{payHistoryRows.map((r: any) => (<tr key={r.id}><td className="py-2">{r.date?.slice(0, 10)}</td><td className="py-2 text-right">{formatCurrency(Number(r.amount || 0))}</td><td className="py-2">{r.payment_method ?? r.account ?? "—"}</td><td className="py-2 font-mono">{r.reference_no ?? "—"}</td></tr>))}</tbody></table>)}
+          {payHistoryRows.length > 0 && (<table className="w-full text-left text-xs"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Date</th><th className="pb-2 text-right">Amount</th><th className="pb-2">Method</th><th className="pb-2">Reference</th><th className="pb-2 text-center">Actions</th></tr></thead><tbody className="divide-y divide-border">{payHistoryRows.map((r: any) => (<tr key={r.id}><td className="py-2">{r.date?.slice(0, 10)}</td><td className="py-2 text-right">{formatCurrency(Number(r.amount || 0))}</td><td className="py-2">{r.payment_method ?? r.account ?? "—"}</td><td className="py-2 font-mono">{r.reference_no ?? "—"}</td><td className="py-2 text-center">{paymentActions(r, allPeriods.find((x: any) => x.id === payHistoryPeriodId) ?? null)}</td></tr>))}</tbody></table>)}
         </div>
         <div className="text-xs">
           <h2 className="text-sm font-bold text-foreground mb-1">Employee Ledger</h2>
@@ -721,7 +833,7 @@ export function EmployeesClient(props: {
             <div key={p.id} className="border border-border rounded-lg p-3 mb-2">
               <div className="flex justify-between font-semibold"><span>{p.month}/{p.year} ({p.status})</span><span>Net {formatCurrency(Number(p.net_payable || 0))} · Paid {formatCurrency(Number(p.paid_amount || 0))} · Balance {formatCurrency(Number(p.balance_amount || 0))}</span></div>
               {(ledgerPayments[p.id] ?? []).length > 0 ? (
-                <ul className="mt-2 space-y-1 text-muted-foreground">{(ledgerPayments[p.id] ?? []).map((r: any) => (<li key={r.id}>{r.date?.slice(0, 10)} — {formatCurrency(Number(r.amount || 0))} via {r.payment_method ?? r.account ?? "—"}{r.reference_no ? ` (${r.reference_no})` : ""}</li>))}</ul>
+                <ul className="mt-2 space-y-1 text-muted-foreground">{(ledgerPayments[p.id] ?? []).map((r: any) => (<li key={r.id}>{r.date?.slice(0, 10)} — {formatCurrency(Number(r.amount || 0))} via {r.payment_method ?? r.account ?? "—"}{r.reference_no ? ` (${r.reference_no})` : ""}{paymentActions(r, p)}</li>))}</ul>
               ) : (<p className="text-muted-foreground mt-1">No payments yet.</p>)}
             </div>
           ))}
@@ -735,7 +847,7 @@ export function EmployeesClient(props: {
         <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Employee</th><th className="pb-2">Period</th><th className="pb-2 text-right">Net payable</th><th className="pb-2 text-center">Action</th></tr></thead>
           <tbody className="divide-y divide-border">
             {drafts.length === 0 && <tr><td colSpan={4} className="py-4 text-muted-foreground">No drafts — run a payroll from the Run payroll button above to create one.</td></tr>}
-            {drafts.map((p: any) => (<tr key={p.id}><td className="py-2 font-semibold">{employeeName(p.employee_id)}</td><td className="py-2">{p.month}/{p.year}</td><td className="py-2 text-right">{formatCurrency(Number(p.net_payable || 0))}</td><td className="py-2 text-center"><button type="button" onClick={() => handleApprove(p.id)} className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Approve</button></td></tr>))}
+            {drafts.map((p: any) => (<tr key={p.id}><td className="py-2 font-semibold">{employeeName(p.employee_id)}</td><td className="py-2">{p.month}/{p.year}</td><td className="py-2 text-right">{formatCurrency(Number(p.net_payable || 0))}</td><td className="py-2 text-center"><button type="button" onClick={() => handleApprove(p.id)} className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Approve</button>{periodActions(p)}</td></tr>))}
           </tbody></table></div>
       </div>)}
 
@@ -749,7 +861,7 @@ export function EmployeesClient(props: {
         <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[720px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Employee</th><th className="pb-2">Period</th><th className="pb-2 text-right">Gross</th><th className="pb-2 text-right">Net payable</th><th className="pb-2 text-right">Paid</th><th className="pb-2 text-right">Balance</th><th className="pb-2 text-center">Status / Actions</th></tr></thead>
           <tbody className="divide-y divide-border">
             {visibleFinalized.length === 0 && <tr><td colSpan={7} className="py-4 text-muted-foreground">No payroll periods yet — run the first draft from the Run payroll button above.</td></tr>}
-            {visibleFinalized.map((p: any) => (<tr key={p.id}><td className="py-2 font-semibold">{employeeName(p.employee_id)}</td><td className="py-2">{p.month}/{p.year}</td><td className="py-2 text-right">{formatCurrency(Number(p.gross_pay || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(p.net_payable || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(p.paid_amount || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(p.balance_amount || 0))}</td><td className="py-2 text-center">{p.status}<button type="button" onClick={() => setPrintPayroll(p)} className="ml-2 px-2 py-0.5 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print</button>{p.status === "draft" && (<button type="button" onClick={() => handleApprove(p.id)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Approve</button>)}{(p.status === "approved" || p.status === "partially_paid") && Number(p.balance_amount || 0) > 0 && (<button type="button" onClick={() => setPayPeriod(p)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Pay</button>)}</td></tr>))}
+            {visibleFinalized.map((p: any) => (<tr key={p.id}><td className="py-2 font-semibold">{employeeName(p.employee_id)}</td><td className="py-2">{p.month}/{p.year}</td><td className="py-2 text-right">{formatCurrency(Number(p.gross_pay || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(p.net_payable || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(p.paid_amount || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(p.balance_amount || 0))}</td><td className="py-2 text-center">{p.status}<button type="button" onClick={() => setPrintPayroll(p)} className="ml-2 px-2 py-0.5 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print</button>{p.status === "draft" && (<button type="button" onClick={() => handleApprove(p.id)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Approve</button>)}{(p.status === "approved" || p.status === "partially_paid") && Number(p.balance_amount || 0) > 0 && (<button type="button" onClick={() => setPayPeriod(p)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Pay</button>)}{periodActions(p)}</td></tr>))}
           </tbody></table></div>
       </div>)}
 
@@ -773,10 +885,25 @@ export function EmployeesClient(props: {
       {/* Advances */}
       {tab === "advances" && (<div className="expensive-card p-5">
         <div className="flex items-center justify-between gap-3 mb-4"><h2 className="text-sm font-bold text-foreground mb-1">Advances</h2><button type="button" onClick={() => setAdvDialogOpen(true)} className="shrink-0 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">Record advance</button></div>
-        <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Employee</th><th className="pb-2">Date</th><th className="pb-2 text-right">Amount</th><th className="pb-2 text-right">Recovered</th><th className="pb-2 text-center">Status</th></tr></thead>
+        <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Employee</th><th className="pb-2">Date</th><th className="pb-2 text-right">Amount</th><th className="pb-2 text-right">Recovered</th><th className="pb-2 text-center">Status</th><th className="pb-2 text-center">Actions</th></tr></thead>
           <tbody className="divide-y divide-border">
-            {advances.length === 0 && <tr><td colSpan={5} className="py-4 text-muted-foreground">No advances recorded yet.</td></tr>}
-            {advances.map((a: any) => (<tr key={a.id}><td className="py-2 font-semibold">{employeeNameMap.get(a.employee_id) ?? a.employee_id}</td><td className="py-2">{a.date?.slice(0, 10)}</td><td className="py-2 text-right">{formatCurrency(Number(a.amount || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(a.recovered_amount || 0))}</td><td className="py-2 text-center">{a.status}</td></tr>))}
+            {advances.length === 0 && <tr><td colSpan={6} className="py-4 text-muted-foreground">No advances recorded yet.</td></tr>}
+            {advances.map((a: any) => {
+              const daybookWage = typeof a.notes === "string" && a.notes.includes("[daybook-expense:")
+              return (<tr key={a.id}><td className="py-2 font-semibold">{employeeNameMap.get(a.employee_id) ?? a.employee_id}</td><td className="py-2">{a.date?.slice(0, 10)}</td><td className="py-2 text-right">{formatCurrency(Number(a.amount || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(a.recovered_amount || 0))}</td><td className="py-2 text-center">{a.status}</td><td className="py-2 text-center">{daybookWage ? <span className="text-[11px] text-muted-foreground">Daybook wage — edit there</span> : (<>
+                <button type="button" onClick={() => setEditAdvance(a)} className="px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+                <button type="button" onClick={() => askConfirm({
+                  title: `Delete advance of ${formatCurrency(Number(a.amount || 0))} for ${employeeNameMap.get(a.employee_id) ?? "this employee"}?`,
+                  description: "Cash is mirrored back. Advances already recovered by payroll block the delete — reverse that payroll first.",
+                  confirmLabel: "Delete advance",
+                  run: async (reason) => {
+                    const res = await deleteAdvance(a.id, reason || undefined)
+                    if (!res.success) throw new Error(res.error ?? "Could not delete advance.")
+                    return "Advance deleted — cash corrected."
+                  },
+                })} className="ml-1 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+              </>)}</td></tr>)
+            })}
           </tbody></table></div>
       </div>)}
 
@@ -836,10 +963,70 @@ export function EmployeesClient(props: {
       <AdvanceDialog
         open={advDialogOpen}
         employees={employees}
+        cashAccounts={cashAccounts}
         defaultDate={localToday()}
         onClose={() => setAdvDialogOpen(false)}
         onSaved={(notice) => { setFormNotice(notice); void loadData() }}
       />
+      <AdvanceEditDialog
+        open={editAdvance !== null}
+        advance={editAdvance}
+        employeeName={editAdvance ? employeeName(editAdvance.employee_id) : ""}
+        employees={allEmployees}
+        cashAccounts={cashAccounts}
+        onClose={() => setEditAdvance(null)}
+        onSaved={(notice) => { setFormNotice(notice); void loadData() }}
+      />
+      <PayrollPeriodEditDialog
+        open={editPeriod !== null}
+        period={editPeriod}
+        employeeName={editPeriod ? employeeName(editPeriod.employee_id) : ""}
+        onClose={() => setEditPeriod(null)}
+        onSaved={(notice) => { setFormNotice(notice); void loadData() }}
+      />
+      <PayrollPaymentEditDialog
+        open={editPayment !== null}
+        payment={editPayment?.payment ?? null}
+        period={editPayment?.period ?? null}
+        employeeName={editPayment?.period ? employeeName(editPayment.period.employee_id) : ""}
+        cashAccounts={cashAccounts}
+        onClose={() => setEditPayment(null)}
+        onSaved={(notice) => { setFormNotice(notice); setLedgerPayments({}); void loadData() }}
+      />
+      {confirmAction && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 bg-black/60 overflow-y-auto"
+          onClick={() => { if (!confirmPending) setConfirmAction(null) }} role="presentation">
+          <div role="dialog" aria-modal="true" aria-label={confirmAction.title}
+            onClick={(e) => e.stopPropagation()}
+            className="expensive-card w-full max-w-md p-4 sm:p-6 bg-card border border-border shadow-md rounded-md space-y-4 my-auto max-h-[90dvh] overflow-y-auto text-xs">
+            <div>
+              <h3 className="text-base font-bold text-foreground">{confirmAction.title}</h3>
+              <p className="text-xs text-muted-foreground mt-1">{confirmAction.description}</p>
+            </div>
+            <div>
+              <label htmlFor="confirm-action-reason" className="block font-medium text-foreground mb-1">
+                Reason {confirmAction.needsReason ? "* (required)" : "(optional)"}
+              </label>
+              <input id="confirm-action-reason" value={confirmReason}
+                onChange={(e) => setConfirmReason(e.target.value)}
+                placeholder="Why is this changing?"
+                className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground" />
+            </div>
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setConfirmAction(null)} disabled={confirmPending}
+                className="px-4 py-2.5 rounded-lg bg-card hover:bg-muted text-foreground border border-border text-xs font-semibold cursor-pointer disabled:opacity-50">
+                Go back
+              </button>
+              <button type="button" onClick={runConfirm}
+                disabled={confirmPending || (confirmAction.needsReason && !confirmReason.trim())}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+                {confirmPending ? <SubmitSpinner /> : null}
+                {confirmPending ? "Working…" : confirmAction.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <PayrollRulesDialog
         open={rulesDialogOpen}
         currentRules={estimateRules ?? null}

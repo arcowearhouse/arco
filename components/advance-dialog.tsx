@@ -3,6 +3,7 @@
 /** Record an advance for one employee. Previously an inline form above the advances table. */
 import * as React from "react"
 import { recordAdvance } from "@/app/actions/payroll"
+import { submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 import type { Employee } from "@/lib/types/database"
 import { SubmitSpinner } from "@/components/erp-ui"
 import {
@@ -17,12 +18,14 @@ export function AdvanceDialog({
   open,
   onClose,
   employees,
+  cashAccounts = [],
   defaultDate,
   onSaved,
 }: {
   open: boolean
   onClose: () => void
   employees: Employee[]
+  cashAccounts?: any[]
   defaultDate: string
   onSaved: (notice: string) => void
 }) {
@@ -30,8 +33,10 @@ export function AdvanceDialog({
   const [amount, setAmount] = React.useState("")
   const [date, setDate] = React.useState("")
   const [notes, setNotes] = React.useState("")
+  const [accountId, setAccountId] = React.useState("")
   const [error, setError] = React.useState("")
   const [pending, setPending] = React.useState(false)
+  const tokenRef = React.useRef<string | null>(null)
 
   React.useEffect(() => {
     if (open) {
@@ -39,6 +44,7 @@ export function AdvanceDialog({
       setAmount("")
       setDate(defaultDate)
       setNotes("")
+      setAccountId("")
       setError("")
       setPending(false)
     }
@@ -51,17 +57,22 @@ export function AdvanceDialog({
     if (!(Number(amount) > 0)) return setError("Advance amount must be greater than zero.")
     setPending(true)
     try {
+      const acct = cashAccounts.find((a: any) => a.id === accountId)
       const res = await recordAdvance({
         employeeId,
         date: date || undefined,
         amount: Number(amount),
         notes: notes.trim() || undefined,
+        cashAccountId: accountId || null,
+        account: (acct?.account_kind ?? "cash") as "cash" | "bank" | "online",
+        clientToken: submissionToken(tokenRef, "advance"),
       })
       if (!res.success) {
         setError(res.error ?? "Could not record advance.")
         return
       }
-      onSaved("Advance recorded.")
+      resetSubmissionToken(tokenRef)
+      onSaved("Advance recorded — cash entry posted with it.")
       onClose()
     } finally {
       setPending(false)
@@ -74,7 +85,7 @@ export function AdvanceDialog({
       open={open}
       onClose={onClose}
       title="Record advance"
-      description="Money given to an employee before payday. It is recovered from later payroll runs."
+      description="Money given to an employee before payday. Cash goes out now; it is recovered from later payroll runs."
     >
       <form onSubmit={handleSubmit} className="space-y-4 text-xs">
         {error && (
@@ -118,6 +129,21 @@ export function AdvanceDialog({
             />
           </Field>
         </div>
+        <Field id="adv-account" label="Paid from">
+          <select
+            id="adv-account"
+            value={accountId}
+            onChange={(e) => setAccountId(e.target.value)}
+            className={inputClass}
+          >
+            <option value="">Cash (no specific account)</option>
+            {cashAccounts.map((a: any) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </Field>
         <Field id="adv-notes" label="Notes">
           <input
             id="adv-notes"
