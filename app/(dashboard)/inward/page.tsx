@@ -1,6 +1,6 @@
 "use client"
 
-import { postToken } from "@/lib/idempotency"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 
 import * as React from "react"
 import {
@@ -9,7 +9,7 @@ import {
   Printer,
   FileText,
 } from "lucide-react"
-import { listInward, reverseInward, getInwardInitData, postInward, getInward, deleteInwardDraft } from "@/app/actions/inward"
+import { listInward, reverseInward, getInwardInitData, postInward, getInward, deleteInwardDraft, editPostedInward } from "@/app/actions/inward"
 import { listGodowns, listProducts, listParties, listEmployees } from "@/app/actions/masters"
 import { getCompanySettings } from "@/app/actions/settings"
 import { InwardSlipPrint } from "@/components/print/inward-slip-print"
@@ -28,6 +28,7 @@ import {
 } from "@/components/erp-ui"
 import { InwardDialog } from "@/components/inward-dialog"
 import { InwardSkeleton } from "@/components/route-skeletons"
+import { PostedEditDialog, type PostedEditValues } from "@/components/posted-edit-dialog"
 
 export default function InwardPage() {
   const [vouchers, setVouchers] = React.useState<IncomingGoodsVoucher[]>([])
@@ -58,6 +59,10 @@ export default function InwardPage() {
   const [editDraft, setEditDraft] = React.useState<any | null>(null)
   const [isReversing, setIsReversing] = React.useState(false)
   const [drillFilter, setDrillFilter] = React.useState<string | null>(null)
+  const [rowEdit, setRowEdit] = React.useState<any | null>(null)
+  const [rowEditPending, setRowEditPending] = React.useState(false)
+  const [rowEditError, setRowEditError] = React.useState("")
+  const rowEditTokenRef = React.useRef<string | null>(null)
 
   // Supabase-backed load: DB rows (incoming_goods + incoming_goods_items)
   // are mapped onto the page's local voucher shape; names come from the
@@ -183,6 +188,85 @@ export default function InwardPage() {
     setFormNotice(notice)
     if (warning) setFormWarning(warning)
     void loadData()
+  }
+
+  const openPostedEdit = async (v: IncomingGoodsVoucher) => {
+    const res = await getInward(v.id)
+    if (!res.success) { setFormError(res.error ?? "Could not load the voucher for editing."); return }
+    const full: any = res.data
+    const items = (full.incoming_goods_items ?? []) as any[]
+    const single = items.length === 1
+    resetSubmissionToken(rowEditTokenRef)
+    setRowEditError("")
+    setRowEdit({
+      row: full, single,
+      title: `Edit inward voucher ${full.voucher_no}`,
+      description: "Saving creates a corrected voucher, reverses this one with your reason, and posts the correction — stock is taken back out and re-added. Blocked if the received stock was already dispatched.",
+      fields: [
+        { key: "partyId", label: "Supplier / source", type: "select", required: true,
+          options: owners.map((o) => ({ value: o.id, label: o.name })) },
+        { key: "godownId", label: "Target godown", type: "select", required: true,
+          options: godowns.map((g) => ({ value: g.id, label: g.name })) },
+        { key: "biltyNo", label: "Bilty no" },
+        { key: "vehicleNo", label: "Vehicle no" },
+        { key: "transportCompany", label: "Transport company" },
+        { key: "receivedBy", label: "Received by" },
+        { key: "vehicleExpensePkr", label: "Vehicle expense (PKR, record only)", type: "number", min: 0 },
+        ...(single ? [
+          { key: "productId", label: "Product", type: "select" as const, required: true,
+            options: products.map((pr) => ({ value: pr.id, label: pr.name })) },
+          { key: "bags", label: "Bags", type: "number" as const, min: 0 },
+          { key: "grossWeightKg", label: "Gross weight (kg)", type: "number" as const, required: true, min: 0 },
+          { key: "tareWeightKg", label: "Tare weight (kg)", type: "number" as const, min: 0 },
+          { key: "ratePerUnit", label: "Rate per kg (PKR)", type: "number" as const, min: 0 },
+        ] : []),
+        { key: "notes", label: "Notes",
+          hint: single ? undefined : `This voucher has ${items.length} lines; lines are preserved exactly, only the header fields here change.` },
+      ],
+      initial: {
+        partyId: full.party_id ?? "", godownId: full.godown_id ?? "",
+        biltyNo: full.bilty_no ?? "", vehicleNo: full.vehicle_no ?? "",
+        transportCompany: full.transport_company ?? "", receivedBy: full.received_by ?? "",
+        vehicleExpensePkr: full.vehicle_expense_pkr != null ? String(full.vehicle_expense_pkr) : "",
+        productId: single ? (items[0].product_id ?? "") : "",
+        bags: single ? String(items[0].bags_count ?? 0) : "",
+        grossWeightKg: single ? String(items[0].gross_weight_kg ?? 0) : "",
+        tareWeightKg: single ? String(items[0].tare_weight_kg ?? 0) : "",
+        ratePerUnit: single ? String(items[0].rate_per_unit ?? 0) : "",
+        notes: full.notes ?? "",
+      },
+    })
+  }
+
+  const handleRowEditSave = async (values: PostedEditValues, reason: string) => {
+    if (!rowEdit || rowEditPending) return
+    setRowEditPending(true)
+    setRowEditError("")
+    try {
+      const row = rowEdit.row
+      const res = await editPostedInward(row.id, {
+        partyId: values.partyId, godownId: values.godownId,
+        biltyNo: values.biltyNo || undefined, vehicleNo: values.vehicleNo || undefined,
+        transportCompany: values.transportCompany || undefined,
+        receivedBy: values.receivedBy || undefined,
+        vehicleExpensePkr: values.vehicleExpensePkr ? Number(values.vehicleExpensePkr) : undefined,
+        isCustomerOwned: row.is_customer_owned ?? undefined,
+        ownerPartyId: row.owner_party_id ?? undefined,
+        notes: values.notes || undefined, reason,
+        clientToken: submissionToken(rowEditTokenRef, "inward-edit"),
+        items: rowEdit.single
+          ? [{ productId: values.productId, bags: Number(values.bags) || 0,
+               grossWeightKg: Number(values.grossWeightKg), tareWeightKg: Number(values.tareWeightKg) || 0,
+               ratePerUnit: Number(values.ratePerUnit) || 0,
+               lotNo: row.incoming_goods_items?.[0]?.lot_no ?? undefined }]
+          : undefined,
+      })
+      if (!res.success) { setRowEditError(res.error ?? "Could not save the edit."); return }
+      setFormNotice(`Inward voucher ${row.voucher_no} corrected — new voucher ${(res.data as any)?.corrected?.voucher_no ?? ""} posted, original reversed.`)
+      resetSubmissionToken(rowEditTokenRef)
+      setRowEdit(null)
+      await loadData()
+    } finally { setRowEditPending(false) }
   }
 
   const visibleVouchers = drillFilter === "today"
@@ -347,6 +431,9 @@ export default function InwardPage() {
                         </button>
                       )}
                       {v.status === "posted" && (
+                        <button type="button" onClick={() => void openPostedEdit(v)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title="Edit this posted voucher — a corrected voucher is posted and this one reversed">Edit</button>
+                      )}
+                      {v.status === "posted" && (
                         <button
                           type="button"
                           onClick={() => setReversalTarget(v)}
@@ -462,6 +549,18 @@ export default function InwardPage() {
         setOwners={setOwners}
         onSaved={handleDialogSaved}
         onPrinted={(v) => setSelectedVoucherForPrint(v)}
+      />
+      <PostedEditDialog
+        open={!!rowEdit}
+        title={rowEdit?.title ?? ""}
+        description={rowEdit?.description ?? ""}
+        fields={rowEdit?.fields ?? []}
+        initial={rowEdit?.initial ?? {}}
+        requireReason
+        pending={rowEditPending}
+        error={rowEditError}
+        onClose={() => setRowEdit(null)}
+        onSave={handleRowEditSave}
       />
       <ConfirmDialog
         open={!!deleteTarget}

@@ -36,7 +36,8 @@ import {
   Layers,
 } from "lucide-react"
 import { getBardanaLedger } from "@/app/actions/finance"
-import { listPackingRecords, createPackingRecord, listBatches, getPackingInitData , reversePackingRecord } from "@/app/actions/production"
+import { listPackingRecords, createPackingRecord, editPackingRecord, listBatches, getPackingInitData , reversePackingRecord } from "@/app/actions/production"
+import { submissionToken, resetSubmissionToken, postToken } from "@/lib/idempotency"
 import { listPackagingTypes, listProducts, listParties, createParty, createProduct, createPackagingType } from "@/app/actions/masters"
 import { PackingRecordPrint } from "@/components/print/packing-record-print"
 import { PrintButton } from "@/components/print/print-button"
@@ -100,6 +101,9 @@ function PackingPageInner() {
   const [packaging, setPackaging] = React.useState<PackagingType[]>([])
   const [packingRecords, setPackingRecords] = React.useState<PackingRecord[]>([])
   const [packingDeleteTarget, setPackingDeleteTarget] = React.useState<any | null>(null)
+  const [packingEditTarget, setPackingEditTarget] = React.useState<any | null>(null)
+  const packTokenRef = React.useRef<string | null>(null)
+  const batchPackTokenRef = React.useRef<string | null>(null)
   const [isPackingReversing, setIsPackingReversing] = React.useState(false)
   const [printPacking, setPrintPacking] = React.useState<PackingRecord | null>(null)
   const [products, setProducts] = React.useState<Product[]>([])
@@ -157,12 +161,33 @@ function PackingPageInner() {
     if (!packingDeleteTarget || isPackingReversing) return
     setIsPackingReversing(true)
     try {
-      const res = await reversePackingRecord(packingDeleteTarget.id, `${reasonCode}: ${reason}`)
+      const res = await reversePackingRecord(packingDeleteTarget.id, `${reasonCode}: ${reason}`, postToken("packing:reverse", packingDeleteTarget.id))
       if (!res.success) { setFormError(res.error ?? "Could not delete the packing entry."); setPackingDeleteTarget(null); return }
       setFormNotice(`${packingDeleteTarget.packing_no} deleted — packaging stock restored.`)
       setPackingDeleteTarget(null)
       await loadData()
     } finally { setIsPackingReversing(false) }
+  }
+
+  const handleEditPacking = (r: any) => {
+    setPackingEditTarget(r)
+    setProductId(r.output_product_id ?? "")
+    const lines = Array.isArray(r.packing_lines) && r.packing_lines.length
+      ? r.packing_lines
+      : [{ packaging_type_id: r.packaging_type_id, bags: r.bags_packed, packed_kg: r.total_packed_kg }]
+    setPackingLines(lines.map((l: any, i: number) => ({ key: i + 1, packagingId: l.packaging_type_id ?? "", bags: Number(l.bags) || 0, packedKg: Number(l.packed_kg) || 0 })))
+    setDamagedBags(Number(r.damaged_bags) || 0)
+    setPackingRate(Number(r.packing_rate) || 0)
+    setPartyId(r.party_id ?? "")
+    setProcessingType(r.processing_type ?? "")
+    setNetWeightKg(r.net_weight_kg ?? null)
+    setProcessingAmount(Number(r.processing_amount) || 0)
+    setManualFee(r.manual_packing_fee ?? null)
+    setNotes(r.notes ?? "")
+    setTreatmentInputs((r.treatment_inputs ?? []).map((t: any, i: number) => ({ key: i + 1, materialName: t.material_name ?? "", qty: Number(t.qty) || 0, unit: t.unit ?? "kg", note: t.note ?? "" })))
+    setFormNotice(`Editing packing ${r.packing_no} — change the form and save; the original is reversed and a corrected entry posted.`)
+    setFormError("")
+    goTab("standalone")
   }
 
   const loadData = React.useCallback(async () => {
@@ -310,11 +335,13 @@ function PackingPageInner() {
         lines: [{ packagingTypeId: batchPackagingId, bags: batchBags, packedKg: selectedBatchOutputKg }],
         netWeightKg: selectedBatchOutputKg,
         notes: `Batch packing for ${selectedBatch.batch_no}`,
+        clientToken: submissionToken(batchPackTokenRef, "packing-batch-create"),
       })
       if (!res.success) {
         setFormError(res.error ?? "Could not record the batch packing.")
         return
       }
+      resetSubmissionToken(batchPackTokenRef)
       const row: any = res.data
       setFormNotice(`${row.packing_no ?? "Packing"} recorded for batch ${selectedBatch.batch_no} — ${batchBags} bags packed, ${batchDamaged} damaged, charge ${formatCurrency(batchCharge)}.`)
       setShowBatchConfirm(false)
@@ -381,7 +408,15 @@ function PackingPageInner() {
     const firstType = packingLines[0]?.packagingId
     if (firstType) neededByType.set(firstType, (neededByType.get(firstType) ?? 0) + damagedBags)
     for (const [typeId, needed] of neededByType) {
-      const closing = bardanaClosing(typeId)
+      let closing = bardanaClosing(typeId)
+      if (packingEditTarget) {
+        // Reversing the original restores its bags first.
+        const oldLines = Array.isArray(packingEditTarget.packing_lines) && packingEditTarget.packing_lines.length
+          ? packingEditTarget.packing_lines
+          : [{ packaging_type_id: packingEditTarget.packaging_type_id, bags: packingEditTarget.bags_packed }]
+        for (const l of oldLines) if (l.packaging_type_id === typeId) closing += Number(l.bags) || 0
+        if (packingEditTarget.packaging_type_id === typeId) closing += Number(packingEditTarget.damaged_bags) || 0
+      }
       const pkg = packaging.find((p) => p.id === typeId)
       if (pkg && closing < needed) {
         failPack("packing-bags", `Insufficient bag stock: ${closing} ${pkg.name} bags available per the bardana ledger, but ${needed} needed. Purchase more bardana first.`)
@@ -423,7 +458,7 @@ function PackingPageInner() {
       // this packs output already in stock; batch packing in
       // Production moves seed stock. Treatment inputs are recorded
       // only and never touch stock.
-      const res = await createPackingRecord({
+      const packingPayload = {
         packagingTypeId: packingLines[0]?.packagingId ?? "",
         outputProductId: productId || undefined,
         bagsPacked: totalBagsPacked,
@@ -445,13 +480,20 @@ function PackingPageInner() {
         treatmentInputs: treatmentInputs
           .filter((t) => t.materialName.trim())
           .map((t) => ({ materialName: t.materialName, qty: Number(t.qty) || 0, unit: t.unit || "kg", note: t.note || undefined })),
-      })
+      }
+      const res = packingEditTarget
+        ? await editPackingRecord(packingEditTarget.id, packingPayload, submissionToken(packTokenRef, "packing-edit"))
+        : await createPackingRecord({ ...packingPayload, clientToken: submissionToken(packTokenRef, "packing-create") })
       if (!res.success) {
         setFormError(res.error ?? "Could not record the packing.")
         return
       }
+      resetSubmissionToken(packTokenRef)
       const row: any = res.data
-      setFormNotice(`${row.packing_no ?? "Packing"} recorded — ${totalBagsPacked} bags packed, ${damagedBags} damaged, charge ${formatCurrency(totalCharge)}${manualFee !== null ? " (manual fee)" : ""}.`)
+      setFormNotice(packingEditTarget
+        ? `${packingEditTarget.packing_no} edited — original reversed, corrected entry ${row.packing_no ?? ""} posted.`
+        : `${row.packing_no ?? "Packing"} recorded — ${totalBagsPacked} bags packed, ${damagedBags} damaged, charge ${formatCurrency(totalCharge)}${manualFee !== null ? " (manual fee)" : ""}.`)
+      setPackingEditTarget(null)
       setShowConfirm(false)
       // Offer the packing record print immediately (History tab shows it).
       setPrintPacking({ ...draftRecord, packing_no: row.packing_no ?? draftRecord.packing_no, status: "posted" } as any)
@@ -637,9 +679,12 @@ function PackingPageInner() {
           <div>
             <h2 className="text-sm font-bold text-foreground flex items-center gap-2">
               <PackageCheck className="h-4 w-4 text-emerald-500" />
-              Record Packing &amp; Bagging
+              {packingEditTarget ? `Edit packing ${packingEditTarget.packing_no}` : "Record Packing & Bagging"}
             </h2>
             <p className="text-xs text-muted-foreground mt-1">Weigh the packed output. Packing uses bardana only — seed stock is unchanged. To move seed stock, pack from a production batch.</p>
+            {packingEditTarget && (
+              <button type="button" onClick={() => { setPackingEditTarget(null); goTab("history") }} className="px-3 py-1.5 rounded-md bg-muted text-foreground text-[11px] font-semibold cursor-pointer">Cancel edit</button>
+            )}
           </div>
           <form onSubmit={handleRecordPacking} className="space-y-4 text-xs">
             <div>
@@ -785,7 +830,7 @@ function PackingPageInner() {
             <div className="flex items-center justify-end gap-3 pt-2">
               <button type="submit" disabled={isPending} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed">
                 {isPending ? <SubmitSpinner /> : <CheckCircle2 className="h-4 w-4" />}
-                <span>{isPending ? "Posting…" : "Post & Deduct Bardana"}</span>
+                <span>{isPending ? "Posting…" : packingEditTarget ? "Save Edit & Repost" : "Post & Deduct Bardana"}</span>
               </button>
             </div>
           </form>
@@ -834,11 +879,14 @@ function PackingPageInner() {
                     </td>
                     <td className="py-3 text-center">
                       <button type="button" onClick={() => setPrintPacking(r)} className="px-2 py-1 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print</button>
-                      {r.status !== "reversed" && !(r as any).batch_id && (
-                        <button type="button" onClick={() => setPackingDeleteTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer" title="Delete this packing entry — packaging stock is restored">Delete</button>
+                      {r.status !== "reversed" && !(r as any).job_or_batch_id && (
+                        <>
+                          <button type="button" onClick={() => handleEditPacking(r)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title="Edit — original is reversed and a corrected entry posted">Edit</button>
+                          <button type="button" onClick={() => setPackingDeleteTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer" title="Delete this packing entry — packaging stock is restored">Delete</button>
+                        </>
                       )}
-                      {r.status !== "reversed" && (r as any).batch_id && (
-                        <span className="block text-[10px] text-muted-foreground font-sans" title="Part of a production batch">Delete via batch</span>
+                      {r.status !== "reversed" && (r as any).job_or_batch_id && (
+                        <span className="block text-[10px] text-muted-foreground font-sans" title="Part of a production batch">Edit / Delete via batch</span>
                       )}
                     </td>
                   </tr>
@@ -960,9 +1008,9 @@ function PackingPageInner() {
 
       <ConfirmDialog
         open={showConfirm}
-        title="Post this packing record?"
+        title={packingEditTarget ? "Save this packing edit?" : "Post this packing record?"}
         description={draftRecord ? `This packing run will pack ${draftRecord.bags_packed} bags (${formatWeight(draftRecord.total_packed_kg)}) of ${draftRecord.output_product_name || "the selected product"} and use ${draftRecord.bags_packed + (draftRecord.damaged_bags || 0)} ${draftRecord.packaging_name || "bags"}. Packing charge: ${formatCurrency(draftRecord.packing_charge)}.` : ""}
-        confirmLabel="Post & Deduct Bardana"
+        confirmLabel={packingEditTarget ? "Save Edit & Repost" : "Post & Deduct Bardana"}
         pending={isPending}
         onConfirm={handleConfirmPacking}
         onCancel={() => { setShowConfirm(false); setDraftRecord(null) }}

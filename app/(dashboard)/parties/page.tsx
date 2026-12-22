@@ -38,7 +38,11 @@ import {
 } from "@/app/actions/masters"
 import {
   getPartyStatement, createPartyAdjustment, listOpeningBalances,
+  listPartyAdjustments, editPartyAdjustment, reversePartyAdjustment,
+  updateOpeningBalance, deleteOpeningBalance,
 } from "@/app/actions/finance"
+import { submissionToken, resetSubmissionToken } from "@/lib/idempotency"
+import { PostedEditDialog, type PostedEditValues } from "@/components/posted-edit-dialog"
 import { logExport } from "@/app/actions/audit-log"
 import { CustomerStatementPrint } from "@/components/print/customer-statement-print"
 import { PrintButton } from "@/components/print/print-button"
@@ -48,6 +52,7 @@ import {
   AlertBanner,
   ConfirmDialog,
   EmptyState,
+  ReversalDialog,
 } from "@/components/erp-ui"
 
 type Tab = "directory" | "statement" | "adjustments" | "openings"
@@ -145,6 +150,17 @@ function PartiesPageInner() {
   const [notice, setNotice] = React.useState("")
   const [pending, setPending] = React.useState(false)
   const [openingsError, setOpeningsError] = React.useState("")
+  const [adjustments, setAdjustments] = React.useState<any[]>([])
+  const [rowEdit, setRowEdit] = React.useState<any | null>(null)
+  const [rowEditPending, setRowEditPending] = React.useState(false)
+  const [rowEditError, setRowEditError] = React.useState("")
+  const rowEditTokenRef = React.useRef<string | null>(null)
+  const adjTokenRef = React.useRef<string | null>(null)
+  const [adjDeleteTarget, setAdjDeleteTarget] = React.useState<any | null>(null)
+  const [adjDeleting, setAdjDeleting] = React.useState(false)
+  const [evidenceDeleteTarget, setEvidenceDeleteTarget] = React.useState<any | null>(null)
+  const [evidenceDeleting, setEvidenceDeleting] = React.useState(false)
+  const [masterOpeningDeleteTarget, setMasterOpeningDeleteTarget] = React.useState<PartyRow | null>(null)
 
   // Keep the tab in sync if the URL changes under us (back/forward).
   React.useEffect(() => {
@@ -165,13 +181,14 @@ function PartiesPageInner() {
       setIsLoading(true)
     }
     try {
-      const [pa, ob] = await Promise.all([listParties(true), listOpeningBalances()])
+      const [pa, ob, ad] = await Promise.all([listParties(true), listOpeningBalances(), listPartyAdjustments()])
       if (!pa.success) setError(pa.error ?? "Could not load parties.")
       else setParties(Array.isArray(pa.data) ? pa.data : [])
       if (ob.success) { setOpenings(Array.isArray(ob.data) ? ob.data : []); setOpeningsError("") }
       // listOpeningBalances failing must not hide the directory: the
       // Openings tab reports its own error instead.
       else setOpeningsError(ob.error ?? "Could not load opening balances.")
+      if (ad.success) setAdjustments(Array.isArray(ad.data) ? ad.data : [])
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load parties.")
     } finally {
@@ -378,10 +395,13 @@ function PartiesPageInner() {
       const res = await createPartyAdjustment({
         partyId: adjPartyId, amount: adjAmount, direction: adjDirection,
         reason: adjReason.trim(), date: adjDate,
+        clientToken: submissionToken(adjTokenRef, "party-adjustment"),
       })
       if (!res.success) { setAdjError(res.error ?? "Could not post adjustment."); return }
       setAdjResult(res.data)
+      resetSubmissionToken(adjTokenRef)
       setAdjAmount(0); setAdjReason("")
+      void loadData()
       // Refresh the statement if it is showing this party, so the new
       // ADJ row appears without leaving the page.
       if (stmtPartyId === adjPartyId) {
@@ -398,6 +418,126 @@ function PartiesPageInner() {
   for (const o of partyEvidence) {
     const pid = String(o.party_id ?? "")
     if (pid) evidenceByParty.set(pid, (evidenceByParty.get(pid) ?? 0) + (Number(o.amount) || 0))
+  }
+
+  const openRowEdit = (cfg: any) => {
+    resetSubmissionToken(rowEditTokenRef)
+    setRowEditError("")
+    setRowEdit(cfg)
+  }
+
+  const openAdjustmentEdit = (a: any) => {
+    openRowEdit({
+      kind: "adjustment", row: a,
+      title: `Edit adjustment ${a.voucher_no}`,
+      description: "Saving reverses this adjustment and posts a corrected one (new ADJ voucher) — the party balance is reversed and re-posted.",
+      requireReason: true,
+      fields: [
+        { key: "amount", label: "Amount (PKR)", type: "number", required: true, min: 0 },
+        { key: "direction", label: "Direction", type: "select",
+          options: [{ value: "debit", label: "Debit — party owes more / payable falls" }, { value: "credit", label: "Credit — party owes less / payable rises" }] },
+        { key: "date", label: "Date", type: "date" },
+      ],
+      initial: {
+        amount: String(a.amount ?? Math.abs(Number(a.debit || 0) - Number(a.credit || 0))),
+        direction: a.direction ?? (Number(a.debit) > 0 ? "debit" : "credit"),
+        date: String(a.date ?? "").slice(0, 10),
+      },
+    })
+  }
+
+  const openEvidenceEdit = (o: any) => {
+    openRowEdit({
+      kind: "evidence", row: o,
+      title: `Edit opening evidence — ${o.party_id ? partyName(String(o.party_id)) : o.entity_key}`,
+      description: "Updates this migration opening-evidence row. The statement opening changes by the same amount.",
+      requireReason: false,
+      fields: [
+        { key: "amount", label: "Amount (PKR)", type: "number", required: true },
+        { key: "asOf", label: "As of", type: "date" },
+        { key: "sourceNote", label: "Note" },
+      ],
+      initial: {
+        amount: String(o.amount ?? 0), asOf: String(o.as_of ?? "").slice(0, 10),
+        sourceNote: o.source_note ?? "",
+      },
+    })
+  }
+
+  const handleRowEditSave = async (values: PostedEditValues, reason: string) => {
+    if (!rowEdit || rowEditPending) return
+    setRowEditPending(true)
+    setRowEditError("")
+    try {
+      const row = rowEdit.row
+      let res: { success: boolean; data?: any; error?: string }
+      if (rowEdit.kind === "adjustment") {
+        res = await editPartyAdjustment({
+          partyId: row.party_id ?? stmtPartyId, voucherNo: row.voucher_no,
+          amount: Number(values.amount), direction: values.direction as "debit" | "credit",
+          date: values.date || undefined, reason,
+          clientToken: submissionToken(rowEditTokenRef, "adjustment-edit"),
+        })
+        if (res.success) setNotice(`Adjustment ${row.voucher_no} corrected — new adjustment ${res.data?.corrected?.voucherNo ?? ""} posted, original reversed.`)
+      } else {
+        res = await updateOpeningBalance({
+          id: row.id, amount: Number(values.amount),
+          asOf: values.asOf || undefined, sourceNote: values.sourceNote,
+        })
+        if (res.success) setNotice("Opening evidence row updated.")
+      }
+      if (!res.success) { setRowEditError(res.error ?? "Could not save the edit."); return }
+      resetSubmissionToken(rowEditTokenRef)
+      setRowEdit(null)
+      await loadData()
+      if (stmtPartyId) {
+        const r: any = await getPartyStatement({ partyId: stmtPartyId, from: stmtFrom, to: stmtTo })
+        if (r.success) setStmt(r.data)
+      }
+    } finally { setRowEditPending(false) }
+  }
+
+  const handleAdjustmentDelete = async (reasonCode: string, reason: string) => {
+    if (!adjDeleteTarget || adjDeleting) return
+    setAdjDeleting(true)
+    try {
+      const res = await reversePartyAdjustment({
+        partyId: adjDeleteTarget.party_id ?? stmtPartyId,
+        voucherNo: adjDeleteTarget.voucher_no, reason: `${reasonCode}: ${reason}`,
+      })
+      if (!res.success) { setError(res.error ?? "Could not delete the adjustment."); return }
+      setNotice(`Adjustment ${adjDeleteTarget.voucher_no} deleted — its balance effect has been reversed.`)
+      setAdjDeleteTarget(null)
+      await loadData()
+      if (stmtPartyId) {
+        const r: any = await getPartyStatement({ partyId: stmtPartyId, from: stmtFrom, to: stmtTo })
+        if (r.success) setStmt(r.data)
+      }
+    } finally { setAdjDeleting(false) }
+  }
+
+  const handleEvidenceDelete = async () => {
+    if (!evidenceDeleteTarget || evidenceDeleting) return
+    setEvidenceDeleting(true)
+    try {
+      const res = await deleteOpeningBalance(evidenceDeleteTarget.id)
+      if (!res.success) { setError(res.error ?? "Could not delete the opening evidence row."); setEvidenceDeleteTarget(null); return }
+      setNotice("Opening evidence row deleted.")
+      setEvidenceDeleteTarget(null)
+      await loadData()
+    } finally { setEvidenceDeleting(false) }
+  }
+
+  const handleMasterOpeningDelete = async () => {
+    if (!masterOpeningDeleteTarget || pending) return
+    setPending(true)
+    try {
+      const res = await updateParty(masterOpeningDeleteTarget.id, { opening_balance: 0 })
+      if (!res.success) { setError(res.error ?? "Could not clear the opening balance."); setMasterOpeningDeleteTarget(null); return }
+      setNotice(`Opening balance for ${masterOpeningDeleteTarget.name} cleared to zero.`)
+      setMasterOpeningDeleteTarget(null)
+      await loadData()
+    } finally { setPending(false) }
   }
 
   const typeOptions = ["customer", "supplier", "both", "source"]
@@ -550,9 +690,21 @@ function PartiesPageInner() {
                 />
               </div>
               <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]">
-                <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-3">Date</th><th className="pb-3">Voucher</th><th className="pb-3">Type</th><th className="pb-3 text-right">Debit</th><th className="pb-3 text-right">Credit</th><th className="pb-3 text-right">Balance</th></tr></thead>
+                <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-3">Date</th><th className="pb-3">Voucher</th><th className="pb-3">Type</th><th className="pb-3 text-right">Debit</th><th className="pb-3 text-right">Credit</th><th className="pb-3 text-right">Balance</th><th className="pb-3 text-center">Actions</th></tr></thead>
                 <tbody className="divide-y divide-border">
-                  {(stmt.entries ?? []).map((e: any) => (<tr key={e.id}><td className="py-2">{e.date?.slice(0, 10)}</td><td className="py-2 font-mono">{e.voucher_no}</td><td className="py-2">{e.entry_type}</td><td className="py-2 text-right">{formatCurrency(Number(e.debit || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(e.credit || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(e.running_balance || 0))}</td></tr>))}
+                   {(stmt.entries ?? []).map((e: any) => {
+                    const reversedAdj = e.entry_type === "adjustment" && adjustments.some((a: any) => a.voucher_no === e.voucher_no && a.reversed)
+                    const ownerPage = e.entry_type === "invoice" || e.entry_type === "receipt" ? "/billing"
+                      : e.entry_type === "purchase" || e.entry_type === "purchase_return" || e.entry_type === "payment" ? "/purchases"
+                      : e.entry_type === "expense_credit" ? "/daybook" : null
+                    return (<tr key={e.id}><td className="py-2">{e.date?.slice(0, 10)}</td><td className="py-2 font-mono">{e.voucher_no}</td><td className="py-2">{e.entry_type}{reversedAdj ? " (deleted)" : ""}</td><td className="py-2 text-right">{formatCurrency(Number(e.debit || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(e.credit || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(e.running_balance || 0))}</td><td className="py-2 text-center">
+                      {e.entry_type === "adjustment" && !reversedAdj && (<>
+                        <button type="button" onClick={() => openAdjustmentEdit({ ...e, party_id: stmtPartyId })} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+                        <button type="button" onClick={() => setAdjDeleteTarget({ ...e, party_id: stmtPartyId })} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                      </>)}
+                      {ownerPage && (<a href={ownerPage} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on its own page">Open</a>)}
+                    </td></tr>)
+                  })}
                 </tbody>
               </table></div>
             </div>
@@ -588,8 +740,30 @@ function PartiesPageInner() {
               <p className="text-emerald-600 dark:text-emerald-400 font-medium">Posted: voucher {adjResult.voucherNo} — {adjResult.direction} {formatCurrency(Number(adjResult.amount || 0))} for {partyName(adjResult.partyId)}. Reason: {adjResult.reason}</p>
             )}
           </form>
-          <div className="expensive-card p-5 text-xs">
-            <p className="text-muted-foreground">Adjustments already posted appear on the Statement tab as rows of type “adjustment”. This form is the only place adjustments are posted — the Ledgers page links here instead of having its own form.</p>
+          <div className="expensive-card p-5">
+            <h2 className="text-sm font-bold text-foreground mb-1">Posted adjustments ({adjustments.length})</h2>
+            <p className="text-xs text-muted-foreground mb-4">Newest first. Edit reverses the adjustment and posts a corrected one; Delete reverses it so the party balance is restored. Deleted adjustments stay visible, marked deleted.</p>
+            <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[720px]">
+              <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Voucher</th><th className="pb-2">Date</th><th className="pb-2">Party</th><th className="pb-2">Direction</th><th className="pb-2 text-right">Amount</th><th className="pb-2">Reason</th><th className="pb-2 text-center">Actions</th></tr></thead>
+              <tbody className="divide-y divide-border">
+                {adjustments.length === 0 && <tr><td colSpan={7} className="py-4"><EmptyState title="No party adjustments yet" hint="Post one with the form above." /></td></tr>}
+                {adjustments.map((a: any) => (
+                  <tr key={a.id}>
+                    <td className="py-2 font-mono font-bold">{a.voucher_no}{a.reversed ? " (deleted)" : ""}</td>
+                    <td className="py-2 text-muted-foreground">{String(a.date ?? "").slice(0, 10)}</td>
+                    <td className="py-2">{a.party_name}</td>
+                    <td className="py-2 capitalize">{a.direction}</td>
+                    <td className="py-2 text-right font-bold">{formatCurrency(Number(a.amount || 0))}</td>
+                    <td className="py-2 text-muted-foreground">{a.notes ?? "—"}</td>
+                    <td className="py-2 text-center">
+                      {!a.reversed && (<>
+                        <button type="button" onClick={() => openAdjustmentEdit(a)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+                        <button type="button" onClick={() => setAdjDeleteTarget(a)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                      </>)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody></table></div>
           </div>
         </div>
       )}
@@ -599,9 +773,9 @@ function PartiesPageInner() {
           {openingsError && <AlertBanner tone="error" message={openingsError} />}
           <div className="expensive-card p-5">
             <h2 className="text-sm font-bold text-foreground mb-1">Master opening balances</h2>
-            <p className="text-xs text-muted-foreground mb-3">The opening-balance field from the party form. Edit it on the Directory tab. A payable opening counts as negative in statements; receivable counts as positive.</p>
+            <p className="text-xs text-muted-foreground mb-3">The opening-balance field from the party form. Edit opens the party form; Delete clears the opening to zero. A payable opening counts as negative in statements; receivable counts as positive.</p>
             <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]">
-              <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-3">Party</th><th className="pb-3">Type</th><th className="pb-3 text-right">Opening</th><th className="pb-3 text-right">Migration evidence</th><th className="pb-3 text-right">Combined opening</th></tr></thead>
+              <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-3">Party</th><th className="pb-3">Type</th><th className="pb-3 text-right">Opening</th><th className="pb-3 text-right">Migration evidence</th><th className="pb-3 text-right">Combined opening</th><th className="pb-3 text-center">Actions</th></tr></thead>
               <tbody className="divide-y divide-border">
                 {parties.map((p) => {
                   const master = Number(p.opening_balance || 0)
@@ -613,6 +787,10 @@ function PartiesPageInner() {
                     <td className="py-2 text-right font-mono">{formatCurrency(signedOpening(master, p.balance_type))} ({p.balance_type})</td>
                     <td className="py-2 text-right font-mono">{formatCurrency(evidence)}</td>
                     <td className="py-2 text-right font-mono font-bold">{formatCurrency(signedOpening(master, p.balance_type) + evidence)}</td>
+                    <td className="py-2 text-center">
+                      <button type="button" onClick={() => openEdit(p)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+                      <button type="button" onClick={() => setMasterOpeningDeleteTarget(p)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                    </td>
                   </tr>)
                 })}
               </tbody>
@@ -620,17 +798,21 @@ function PartiesPageInner() {
           </div>
           <div className="expensive-card p-5">
             <h2 className="text-sm font-bold text-foreground mb-1">Migration evidence rows ({partyEvidence.length})</h2>
-            <p className="text-xs text-muted-foreground mb-3">Evidence rows recorded on the Migration page (opening_balances, kind “party”). These are additional opening on top of the master field — they do not change the master field, and the statement breaks the two apart so a double-count is visible. New evidence rows are still recorded on the Migration page; this tab only displays them.</p>
+            <p className="text-xs text-muted-foreground mb-3">Evidence rows recorded on the Migration page (opening_balances, kind “party”). These are additional opening on top of the master field — they do not change the master field, and the statement breaks the two apart so a double-count is visible. New evidence rows are still recorded on the Migration page; here they can be edited or deleted.</p>
             {partyEvidence.length === 0 && <EmptyState title="No party opening evidence rows" hint="Migration evidence rows for parties will appear here once recorded." />}
             {partyEvidence.length > 0 && (
               <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]">
-                <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-3">Party</th><th className="pb-3 text-right">Amount</th><th className="pb-3">As of</th><th className="pb-3">Note</th></tr></thead>
+                <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-3">Party</th><th className="pb-3 text-right">Amount</th><th className="pb-3">As of</th><th className="pb-3">Note</th><th className="pb-3 text-center">Actions</th></tr></thead>
                 <tbody className="divide-y divide-border">
                   {partyEvidence.map((o: any) => (<tr key={o.id}>
                     <td className="py-2 font-bold">{o.party_id ? partyName(String(o.party_id)) : o.entity_key}</td>
                     <td className="py-2 text-right font-mono">{formatCurrency(Number(o.amount || 0))}</td>
                     <td className="py-2">{String(o.as_of ?? "").slice(0, 10)}</td>
                     <td className="py-2 text-muted-foreground">{o.source_note ?? "—"}</td>
+                    <td className="py-2 text-center">
+                      <button type="button" onClick={() => openEvidenceEdit(o)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+                      <button type="button" onClick={() => setEvidenceDeleteTarget(o)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                    </td>
                   </tr>))}
                 </tbody>
               </table></div>
@@ -657,6 +839,21 @@ function PartiesPageInner() {
         </div>
       )}
 
+      <PostedEditDialog
+        open={!!rowEdit}
+        title={rowEdit?.title ?? ""}
+        description={rowEdit?.description ?? ""}
+        fields={rowEdit?.fields ?? []}
+        initial={rowEdit?.initial ?? {}}
+        requireReason={!!rowEdit?.requireReason}
+        pending={rowEditPending}
+        error={rowEditError}
+        onClose={() => setRowEdit(null)}
+        onSave={handleRowEditSave}
+      />
+      <ReversalDialog open={!!adjDeleteTarget} voucherLabel={adjDeleteTarget?.voucher_no ?? ""} note="The party balance effect of this adjustment will be reversed." pending={adjDeleting} onConfirm={handleAdjustmentDelete} onCancel={() => setAdjDeleteTarget(null)} />
+      <ConfirmDialog open={!!evidenceDeleteTarget} title="Delete this opening evidence row?" description="The party statement opening will drop by this amount." confirmLabel="Delete row" pending={evidenceDeleting} onConfirm={() => void handleEvidenceDelete()} onCancel={() => setEvidenceDeleteTarget(null)} />
+      <ConfirmDialog open={!!masterOpeningDeleteTarget} title={`Clear opening balance for ${masterOpeningDeleteTarget?.name ?? ""}?`} description="The master opening balance becomes zero. Migration evidence rows are not touched." confirmLabel="Clear opening" pending={pending} onConfirm={() => void handleMasterOpeningDelete()} onCancel={() => setMasterOpeningDeleteTarget(null)} />
       <ConfirmDialog
         open={deleteTarget !== null}
         title={`Delete party ${deleteTarget?.name ?? ""}?`}

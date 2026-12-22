@@ -2,7 +2,7 @@
 
 import * as React from "react"
 import Link from "next/link"
-import { getMyProfile, listProfiles, setUserRole, type AppRole } from "@/app/actions/auth"
+import { getMyProfile, listProfiles, setUserRole, updateUserProfile, type AppRole } from "@/app/actions/auth"
 import { AlertBanner, EmptyState } from "@/components/erp-ui"
 import { PeopleSkeleton } from "@/components/route-skeletons"
 
@@ -35,6 +35,10 @@ export default function PeoplePage() {
   const [newRole, setNewRole] = React.useState<AppRole>("storekeeper")
   const [reason, setReason] = React.useState("")
   const [pending, setPending] = React.useState(false)
+  const [editTarget, setEditTarget] = React.useState<ProfileRow | null>(null)
+  const [editName, setEditName] = React.useState("")
+  const [editActive, setEditActive] = React.useState(true)
+  const [editReason, setEditReason] = React.useState("")
 
   const load = React.useCallback(async () => {
     setLoading(true)
@@ -90,6 +94,34 @@ export default function PeoplePage() {
     await load()
   }
 
+  async function confirmProfileEdit() {
+    if (!editTarget) return
+    if (editReason.trim().length < 3) {
+      setError("A reason of at least 3 characters is required.")
+      return
+    }
+    setPending(true)
+    const res = await updateUserProfile({
+      targetUserId: editTarget.id,
+      displayName: editName.trim(),
+      isActive: editActive,
+      reason: editReason.trim(),
+    })
+    setPending(false)
+    if (!res.success) {
+      setError(res.error ?? "Profile update failed.")
+      return
+    }
+    setNotice(
+      editActive === false && editTarget.is_active !== false
+        ? `${editName.trim()} deactivated — they can no longer sign in to the app.`
+        : `Profile for ${editName.trim()} updated.`,
+    )
+    setEditTarget(null)
+    setEditReason("")
+    await load()
+  }
+
   return (
     <div className="space-y-6">
       <div>
@@ -142,7 +174,7 @@ export default function PeoplePage() {
           ) : (
             <div className="space-y-6">
               <p className="text-xs text-muted-foreground">
-                Only Owner / Admin can change roles. Every change needs a reason, and the last active
+                Only Owner / Admin can change roles, edit names, or deactivate logins. Every change needs a reason, and the last active
                 Owner / Admin cannot be demoted. New logins are created by the operator in Supabase
                 Authentication (see SETUP.md §3) — they appear here once their profile row is linked.
               </p>
@@ -188,17 +220,43 @@ export default function PeoplePage() {
                           <td className="py-2.5 pr-3">{ROLE_LABELS[p.role] ?? p.role}</td>
                           <td className="py-2.5 pr-3">{p.is_active === false ? "Inactive" : "Active"}</td>
                           <td className="py-2.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTarget(p)
-                                setNewRole(p.role)
-                                setReason("")
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-card hover:bg-muted text-foreground border border-border font-semibold cursor-pointer"
-                            >
-                              Change role
-                            </button>
+                            <span className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTarget(p)
+                                  setNewRole(p.role)
+                                  setReason("")
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-card hover:bg-muted text-foreground border border-border font-semibold cursor-pointer"
+                              >
+                                Change role
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditTarget(p)
+                                  setEditName(p.display_name ?? "")
+                                  setEditActive(p.is_active !== false)
+                                  setEditReason("")
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-card hover:bg-muted text-foreground border border-border font-semibold cursor-pointer"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditTarget(p)
+                                  setEditName(p.display_name ?? "")
+                                  setEditActive(p.is_active === false)
+                                  setEditReason("")
+                                }}
+                                className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer ${p.is_active === false ? "bg-card hover:bg-muted text-foreground border-border" : "bg-card hover:bg-red-500/10 text-red-600 dark:text-red-400 border-border"}`}
+                              >
+                                {p.is_active === false ? "Reactivate" : "Deactivate"}
+                              </button>
+                            </span>
                           </td>
                         </tr>
                       ))}
@@ -292,6 +350,83 @@ export default function PeoplePage() {
                 className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {pending ? "Changing…" : "Change role"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editTarget && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4 bg-black/60 overflow-y-auto"
+          onClick={() => { if (!pending) { setEditTarget(null); setEditReason("") } }}
+          role="presentation"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Edit operator ${editTarget.display_name ?? ""}`}
+            onClick={(e) => e.stopPropagation()}
+            className="expensive-card w-full max-w-md p-4 sm:p-6 bg-card border border-border shadow-md rounded-md space-y-4 my-auto max-h-[90dvh] overflow-y-auto text-xs"
+          >
+            <div>
+              <h3 className="text-base font-bold text-foreground">Edit operator</h3>
+              <p className="text-xs text-muted-foreground mt-1">
+                Deactivating blocks sign-in to the app. The last active Owner / Admin cannot be
+                deactivated, and you cannot deactivate yourself. Removing the login itself is done
+                in Supabase Authentication.
+              </p>
+            </div>
+            {error && (
+              <p role="alert" className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400">
+                {error}
+              </p>
+            )}
+            <div>
+              <label htmlFor="user-edit-name" className="block font-medium text-foreground mb-1">Display name *</label>
+              <input
+                id="user-edit-name"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground"
+              />
+            </div>
+            <label className="flex items-center gap-2 font-medium text-foreground cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editActive}
+                onChange={(e) => setEditActive(e.target.checked)}
+                className="h-4 w-4"
+              />
+              Active (can sign in)
+            </label>
+            <div>
+              <label htmlFor="user-edit-reason" className="block font-medium text-foreground mb-1">Reason * (required, at least 3 characters)</label>
+              <textarea
+                id="user-edit-reason"
+                value={editReason}
+                onChange={(e) => setEditReason(e.target.value)}
+                rows={3}
+                placeholder="Why is this profile changing?"
+                className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground resize-y"
+              />
+            </div>
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => { setEditTarget(null); setEditReason("") }}
+                disabled={pending}
+                className="px-4 py-2.5 rounded-lg bg-card hover:bg-muted text-foreground border border-border text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Go back
+              </button>
+              <button
+                type="button"
+                onClick={confirmProfileEdit}
+                disabled={pending || editReason.trim().length < 3 || !editName.trim()}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {pending ? "Saving…" : editActive === false && editTarget.is_active !== false ? "Deactivate" : "Save profile"}
               </button>
             </div>
           </div>

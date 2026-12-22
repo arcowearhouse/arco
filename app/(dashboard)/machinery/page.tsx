@@ -251,7 +251,10 @@ export default function MachineryJobsPage() {
                       </>
                     )}
                     {j.status === "posted" && (
-                      <button type="button" onClick={() => setReversalTarget(j)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                      <>
+                        <button type="button" onClick={() => void handleEditDraft(j)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title="Edit this posted job — original is reversed and a corrected job posted">Edit</button>
+                        <button type="button" onClick={() => setReversalTarget(j)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                      </>
                     )}
                   </td>
                 </tr>

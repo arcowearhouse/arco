@@ -28,7 +28,8 @@ import {
 import { useRouter } from "next/navigation"
 import { formatCurrency, formatWeight, formatBags } from "@/lib/utils"
 import { AlertBanner, ConfirmDialog } from "@/components/erp-ui"
-import { deleteProduct } from "@/app/actions/masters"
+import { deleteProduct, getProduct, listProducts } from "@/app/actions/masters"
+import { ProductFormDialog } from "@/components/product-form-dialog"
 
 type Row = Record<string, any>
 const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0)
@@ -142,6 +143,29 @@ export function StockCard({ summary }: { summary: Row[] }) {
   const deleteGuard = React.useRef(false)
   const [deleteError, setDeleteError] = React.useState("")
   const [deletedIds, setDeletedIds] = React.useState<Set<string>>(new Set())
+  const [editProduct, setEditProduct] = React.useState<any | null>(null)
+  const [allProducts, setAllProducts] = React.useState<any[]>([])
+  const [editNotice, setEditNotice] = React.useState("")
+  const [editLoading, setEditLoading] = React.useState(false)
+  const editGuard = React.useRef(false)
+
+  async function handleEditProduct(id: string) {
+    if (editGuard.current) return
+    editGuard.current = true
+    setEditLoading(true)
+    try {
+      const [one, all] = await Promise.all([getProduct(id), listProducts(true)])
+      if (!one.success || !one.data) {
+        setDeleteError(one.error ?? "Could not load the product for editing.")
+        return
+      }
+      setAllProducts(Array.isArray(all.data) ? all.data : [])
+      setEditProduct(one.data)
+    } finally {
+      setEditLoading(false)
+      editGuard.current = false
+    }
+  }
 
   const byProduct = new Map<string, { id: string; name: string; total: number; low: boolean }>()
   for (const r of summary) {
@@ -185,6 +209,7 @@ export function StockCard({ summary }: { summary: Row[] }) {
         <Link href="/inventory" className="text-xs text-primary hover:underline font-semibold flex items-center gap-1">Full ledger <ArrowUpRight className="h-3.5 w-3.5" /></Link>
       </div>
       {deleteError && <div className="mb-3"><AlertBanner tone="error" message={deleteError} onDismiss={() => setDeleteError("")} /></div>}
+      {editNotice && <div className="mb-3"><AlertBanner tone="success" message={editNotice} onDismiss={() => setEditNotice("")} /></div>}
       <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[560px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2.5">Product / Grade</th><th className="pb-2.5 text-right">Available Weight</th><th className="pb-2.5 text-center">Status</th><th className="pb-2.5 text-center">Action</th></tr></thead>
         <tbody className="divide-y divide-border">
           {productRows.length === 0 && <tr><td colSpan={4} className="py-8 text-center text-muted-foreground">No stock yet. Post an inward voucher.</td></tr>}
@@ -193,7 +218,7 @@ export function StockCard({ summary }: { summary: Row[] }) {
               <td className="py-2.5 font-medium text-foreground">{item.name}</td>
               <td className="py-2.5 text-right font-bold text-foreground">{formatWeight(item.total)}</td>
               <td className="py-2.5 text-center">{item.low ? <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-600 dark:text-amber-400 text-[10px] font-semibold border border-amber-500/20"><AlertTriangle className="h-3 w-3" />Low Stock</span> : <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold border border-emerald-500/20"><CheckCircle2 className="h-3 w-3" />Normal</span>}</td>
-              <td className="py-2.5 text-center"><button type="button" disabled={deletePending} onClick={() => setDeleteTarget({ id: item.id, name: item.name })} className="px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer disabled:opacity-50">Delete</button></td>
+              <td className="py-2.5 text-center whitespace-nowrap"><button type="button" disabled={editLoading || deletePending} onClick={() => void handleEditProduct(item.id)} className="px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer disabled:opacity-50">Edit</button><button type="button" disabled={deletePending} onClick={() => setDeleteTarget({ id: item.id, name: item.name })} className="px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer disabled:opacity-50">Delete</button></td>
             </tr>
           ))}
         </tbody></table></div>
@@ -206,6 +231,14 @@ export function StockCard({ summary }: { summary: Row[] }) {
         destructive
         onConfirm={handleDeleteProduct}
         onCancel={() => setDeleteTarget(null)}
+      />
+      <ProductFormDialog
+        open={editProduct !== null}
+        product={editProduct}
+        products={allProducts}
+        onClose={() => setEditProduct(null)}
+        onSaved={(notice) => { setEditNotice(notice); setEditProduct(null); router.refresh() }}
+        onCreateDraft={() => {}}
       />
     </div>
   )

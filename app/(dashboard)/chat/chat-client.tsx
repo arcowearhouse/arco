@@ -13,12 +13,17 @@ import {
   ChevronRight,
   Bot
 } from 'lucide-react'
-import { 
+import {
   getChatSessions,
-  getChatSession, 
-  saveChatSession, 
-  createNewSession
+  getChatSession,
+  saveChatSession,
+  createNewSession,
+  renameChatSession,
+  editMessageInList,
+  deleteMessageFromList,
+  saveSessionMessages
 } from '@/lib/ai/chat-storage'
+import { submissionToken, resetSubmissionToken } from '@/lib/idempotency'
 import { MarkdownContent } from '@/components/ai/markdown-content'
 
 interface ActionReceipt {
@@ -35,6 +40,7 @@ interface Message {
   timestamp: string
   thinking?: string
   status?: string
+  edited?: boolean
   actions?: ActionReceipt[]
 }
 
@@ -77,6 +83,12 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
   const [input, setInput] = React.useState('')
   const [loading, setLoading] = React.useState(false)
   const [copiedId, setCopiedId] = React.useState<string | null>(null)
+  const [sessionTitle, setSessionTitle] = React.useState('')
+  const [renaming, setRenaming] = React.useState(false)
+  const [renameDraft, setRenameDraft] = React.useState('')
+  const [editingId, setEditingId] = React.useState<string | null>(null)
+  const [editDraft, setEditDraft] = React.useState('')
+  const submitTokenRef = React.useRef<string | null>(null)
 
   const messagesEndRef = React.useRef<HTMLDivElement>(null)
   const textareaRef = React.useRef<HTMLTextAreaElement>(null)
@@ -97,6 +109,7 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
       if (active) {
         setMessages(active.messages as Message[])
         setActiveSessionId(active.id)
+        setSessionTitle(active.title)
       }
       return
     }
@@ -108,6 +121,7 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
         const first = list[0]
         setActiveSessionId(first.id)
         setMessages(first.messages as Message[])
+        setSessionTitle(first.title)
       }
       return
     }
@@ -115,6 +129,7 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
     // Later navigation to bare /chat: stay an empty new chat.
     setActiveSessionId(null)
     setMessages([])
+    setSessionTitle('')
     setInput('')
   }, [sessionId])
 
@@ -188,7 +203,12 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
       const res = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: historyPayload })
+        body: JSON.stringify({
+          messages: historyPayload,
+          // One token per submission: a retry/double-send replays AI
+          // write tools instead of recording them twice.
+          clientToken: submissionToken(submitTokenRef, 'aichat'),
+        })
       })
 
       if (!res.ok) {
@@ -286,6 +306,7 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
       const completedConversation = [...newMessages, finalAssistant]
       setMessages(completedConversation)
 
+      resetSubmissionToken(submitTokenRef)
       const existingSession = getChatSession(currSessionId)
       if (existingSession) {
         saveChatSession({
@@ -293,6 +314,7 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
           messages: completedConversation,
           updatedAt: new Date().toISOString()
         })
+        setSessionTitle(existingSession.title)
       }
     } catch (err: any) {
       console.error('Chat error:', err)
@@ -306,6 +328,35 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
     } finally {
       setLoading(false)
     }
+  }
+
+  const persistMessages = (next: Message[]) => {
+    setMessages(next)
+    if (activeSessionId) saveSessionMessages(activeSessionId, next)
+  }
+
+  const handleDeleteMessage = (message: Message) => {
+    if (loading) return
+    const note = message.actions?.length
+      ? ' This only removes the message here — database actions the AI already took are not undone.'
+      : ''
+    if (!window.confirm(`Delete this message?${note}`)) return
+    persistMessages(deleteMessageFromList(messages, message.id))
+    if (editingId === message.id) setEditingId(null)
+  }
+
+  const handleSaveEdit = (messageId: string) => {
+    if (!editDraft.trim()) return
+    persistMessages(editMessageInList(messages, messageId, editDraft))
+    setEditingId(null)
+  }
+
+  const handleRename = () => {
+    if (!activeSessionId || !renameDraft.trim()) return
+    if (renameChatSession(activeSessionId, renameDraft)) {
+      setSessionTitle(renameDraft.trim())
+    }
+    setRenaming(false)
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -326,6 +377,43 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
     // the messages area scrolls internally and the page itself gets
     // no second scrollbar.
     <div className="-m-4 md:-m-6 lg:-m-8 flex h-[calc(100dvh-4rem)] flex-col bg-background">
+        {activeSessionId && (
+          <div className="px-4 pt-3 sm:px-6">
+            <div className="mx-auto flex w-full max-w-3xl items-center gap-2">
+              {renaming ? (
+                <>
+                  <input
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') handleRename() }}
+                    aria-label="Chat title"
+                    className="min-w-0 flex-1 px-2.5 py-1.5 rounded-lg bg-background border border-border text-xs font-semibold text-foreground"
+                    autoFocus
+                  />
+                  <button type="button" onClick={handleRename} disabled={!renameDraft.trim()}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50">
+                    Save name
+                  </button>
+                  <button type="button" onClick={() => setRenaming(false)}
+                    className="px-3 py-1.5 rounded-lg bg-card hover:bg-muted border border-border text-xs font-semibold cursor-pointer">
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <>
+                  <h2 className="min-w-0 flex-1 truncate text-sm font-bold text-foreground">
+                    {sessionTitle || 'New Conversation'}
+                  </h2>
+                  <button type="button"
+                    onClick={() => { setRenameDraft(sessionTitle); setRenaming(true) }}
+                    className="px-3 py-1.5 rounded-lg bg-card hover:bg-muted border border-border text-xs font-semibold cursor-pointer shrink-0">
+                    Rename
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
         {/* Messages Stream — centered max-width column. */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6">
           <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col space-y-4">
@@ -385,7 +473,28 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
                       )}
 
                       {/* Content */}
-                      {isUser ? (
+                      {editingId === m.id ? (
+                        <div className="space-y-2">
+                          <textarea
+                            value={editDraft}
+                            onChange={(e) => setEditDraft(e.target.value)}
+                            aria-label="Edit message"
+                            rows={4}
+                            className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground resize-y"
+                            autoFocus
+                          />
+                          <div className="flex gap-2">
+                            <button type="button" onClick={() => handleSaveEdit(m.id)} disabled={!editDraft.trim()}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50">
+                              Save edit
+                            </button>
+                            <button type="button" onClick={() => setEditingId(null)}
+                              className="px-3 py-1.5 rounded-lg bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : isUser ? (
                         <p className="whitespace-pre-wrap break-words leading-relaxed select-text font-normal">
                           {m.content}
                         </p>
@@ -396,7 +505,21 @@ export function ChatClient({ actor }: { actor: { userId: string; email: string |
 
                     {/* Metadata & Copy action */}
                     <div className={`flex flex-wrap items-center gap-2 px-1 text-[10px] text-muted-foreground ${isUser ? 'justify-end' : 'justify-start'}`}>
-                      <span>{m.timestamp}</span>
+                      <span>{m.timestamp}{m.edited ? ' · edited' : ''}</span>
+                      {m.content && editingId !== m.id && (
+                        <>
+                          <button type="button" disabled={loading}
+                            onClick={() => { setEditingId(m.id); setEditDraft(m.content) }}
+                            className="hover:text-foreground cursor-pointer disabled:opacity-50">
+                            Edit
+                          </button>
+                          <button type="button" disabled={loading}
+                            onClick={() => handleDeleteMessage(m)}
+                            className="hover:text-red-500 cursor-pointer disabled:opacity-50">
+                            Delete
+                          </button>
+                        </>
+                      )}
                       {!isUser && m.content && (
                         <button
                           type="button"

@@ -1,6 +1,6 @@
 "use client"
 
-import { postToken } from "@/lib/idempotency"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 
 import * as React from "react"
 import {
@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   Download,
 } from "lucide-react"
-import { listGatePasses, getGatePass, postGatePass, deleteGatePassDraft, reverseGatePass, approveGatePass, getGatePassInitData } from "@/app/actions/gatepass"
+import { listGatePasses, getGatePass, postGatePass, deleteGatePassDraft, reverseGatePass, approveGatePass, getGatePassInitData, editPostedGatePass, editGatePassReturn, reverseGatePassReturn } from "@/app/actions/gatepass"
 import { getStockSummary } from "@/app/actions/inventory"
 import { listGodowns, listProducts, listParties, listPackagingTypes } from "@/app/actions/masters"
 import { getCompanySettings, getAppSetting } from "@/app/actions/settings"
@@ -31,6 +31,7 @@ import {
 } from "@/components/erp-ui"
 import dynamic from "next/dynamic"
 import { GatepassSkeleton } from "@/components/route-skeletons"
+import { PostedEditDialog, type PostedEditValues } from "@/components/posted-edit-dialog"
 
 // Dialogs are code-split: each returns null while closed (verified in
 // its component), so splitting its chunk out of the page bundle changes
@@ -96,6 +97,13 @@ export default function GatePassPage() {
   const [isApproving, setIsApproving] = React.useState(false)
   const [isReversing, setIsReversing] = React.useState(false)
   const [drillFilter, setDrillFilter] = React.useState<string | null>(null)
+  const [returns, setReturns] = React.useState<any[]>([])
+  const [rowEdit, setRowEdit] = React.useState<any | null>(null)
+  const [rowEditPending, setRowEditPending] = React.useState(false)
+  const [rowEditError, setRowEditError] = React.useState("")
+  const rowEditTokenRef = React.useRef<string | null>(null)
+  const [returnDeleteTarget, setReturnDeleteTarget] = React.useState<any | null>(null)
+  const [returnDeleting, setReturnDeleting] = React.useState(false)
 
   // Register filters (combined with the dashboard drill-down filter).
   const [filterStatus, setFilterStatus] = React.useState("")
@@ -150,6 +158,7 @@ export default function GatePassPage() {
         setApprovalRequired(v === true || v === "true" || (v && typeof v === "object" && (v.required === true || v.enabled === true || v.value === true)))
       }
       setSummaryRows(Array.isArray(data.summary) ? data.summary : [])
+      setReturns(Array.isArray(data.returns) ? data.returns : [])
       setGatePasses((Array.isArray(data.passes) ? data.passes : []).map((row: any) => ({
         ...row,
         customer_name: partyList.find((x) => x.id === row.customer_id)?.name ?? "Not set",
@@ -315,6 +324,132 @@ export default function GatePassPage() {
   const handleDialogSaved = (notice: string) => {
     setFormNotice(notice)
     void loadData()
+  }
+
+  const openRowEdit = (cfg: any) => {
+    resetSubmissionToken(rowEditTokenRef)
+    setRowEditError("")
+    setRowEdit(cfg)
+  }
+
+  const openPostedEdit = async (gp: GatePassRow) => {
+    const res = await getGatePass(gp.id)
+    if (!res.success) { setFormError(res.error ?? "Could not load the gate pass for editing."); return }
+    const full: any = res.data
+    const items = (full.gate_pass_items ?? []) as any[]
+    const single = items.length === 1
+    openRowEdit({
+      kind: "pass", row: full, single,
+      title: `Edit gate pass ${full.pass_no}`,
+      description: "Saving creates a corrected gate pass (new pass number), reverses this one with your reason, and posts the correction — stock is restored and re-deducted. If approval is required, the correction waits for approval before deducting.",
+      requireReason: true,
+      fields: [
+        { key: "customerId", label: "Customer", type: "select", required: true,
+          options: customers.map((c) => ({ value: c.id, label: c.name })) },
+        { key: "godownId", label: "Dispatch godown", type: "select", required: true,
+          options: godowns.map((g) => ({ value: g.id, label: g.name })) },
+        { key: "vehicleNo", label: "Vehicle no" },
+        { key: "driverName", label: "Driver name" },
+        { key: "driverPhone", label: "Driver phone" },
+        { key: "transporter", label: "Transporter" },
+        { key: "receiverName", label: "Receiver name" },
+        { key: "receiverContact", label: "Receiver contact" },
+        { key: "dispatchMode", label: "Dispatch mode" },
+        { key: "orderRef", label: "Order ref" },
+        ...(single ? [
+          { key: "productId", label: "Product", type: "select" as const, required: true,
+            options: products.map((pr) => ({ value: pr.id, label: pr.name })) },
+          { key: "bags", label: "Bags", type: "number" as const, min: 0 },
+          { key: "netWeightKg", label: "Net weight (kg)", type: "number" as const, required: true, min: 0 },
+        ] : []),
+        { key: "notes", label: "Notes",
+          hint: single ? undefined : `This pass has ${items.length} lines; lines are preserved exactly, only the header fields here change.` },
+      ],
+      initial: {
+        customerId: full.customer_id ?? "", godownId: full.godown_id ?? "",
+        vehicleNo: full.vehicle_no ?? "", driverName: full.driver_name ?? "",
+        driverPhone: full.driver_phone ?? "", transporter: full.transporter ?? "",
+        receiverName: full.receiver_name ?? "", receiverContact: full.receiver_contact ?? "",
+        dispatchMode: full.dispatch_mode ?? "", orderRef: full.order_ref ?? "",
+        productId: single ? (items[0].product_id ?? "") : "",
+        bags: single ? String(items[0].bags_count ?? 0) : "",
+        netWeightKg: single ? String(items[0].net_weight_kg ?? 0) : "",
+        notes: full.notes ?? "",
+      },
+    })
+  }
+
+  const openReturnEdit = (r: any) => {
+    openRowEdit({
+      kind: "return", row: r,
+      title: `Edit return on ${r.gate_passes?.pass_no ?? "gate pass"}`,
+      description: "Saving deletes this return (its restock is taken back out) and records a corrected return for the same product and owner.",
+      requireReason: true,
+      fields: [
+        { key: "qtyKg", label: "Returned quantity (kg)", type: "number", required: true, min: 0 },
+        { key: "condition", label: "Condition" },
+        { key: "restockDecision", label: "Restock decision", type: "select",
+          options: [{ value: "accepted", label: "Accepted — back into stock" }, { value: "rejected", label: "Rejected — not restocked" }] },
+      ],
+      initial: {
+        qtyKg: String(r.qty_kg ?? ""), condition: r.condition ?? "",
+        restockDecision: r.restock_decision ?? "accepted",
+      },
+    })
+  }
+
+  const handleRowEditSave = async (values: PostedEditValues, reason: string) => {
+    if (!rowEdit || rowEditPending) return
+    setRowEditPending(true)
+    setRowEditError("")
+    try {
+      const row = rowEdit.row
+      let res: { success: boolean; data?: any; error?: string }
+      if (rowEdit.kind === "pass") {
+        res = await editPostedGatePass(row.id, {
+          customerId: values.customerId, godownId: values.godownId,
+          vehicleNo: values.vehicleNo || undefined, driverName: values.driverName || undefined,
+          driverPhone: values.driverPhone || undefined, transporter: values.transporter || undefined,
+          receiverName: values.receiverName || undefined, receiverContact: values.receiverContact || undefined,
+          dispatchMode: values.dispatchMode || undefined, orderRef: values.orderRef || undefined,
+          notes: values.notes || undefined, reason,
+          clientToken: submissionToken(rowEditTokenRef, "gatepass-edit"),
+          items: rowEdit.single
+            ? [{ productId: values.productId, bags: Number(values.bags) || 0, netWeightKg: Number(values.netWeightKg),
+                 partyId: (row.gate_pass_items?.[0]?.party_id ?? undefined) || undefined }]
+            : undefined,
+        })
+        if (res.success) {
+          const corrected = res.data?.corrected
+          setFormNotice(corrected?.status === "awaiting_approval"
+            ? `Gate pass ${row.pass_no} corrected — new pass ${corrected?.pass_no ?? ""} is awaiting approval, original reversed.`
+            : `Gate pass ${row.pass_no} corrected — new pass ${corrected?.pass_no ?? ""} dispatched, original reversed.`)
+        }
+      } else {
+        res = await editGatePassReturn(row.id, {
+          qtyKg: Number(values.qtyKg), condition: values.condition || undefined,
+          restockDecision: values.restockDecision as "accepted" | "rejected",
+          reason, clientToken: submissionToken(rowEditTokenRef, "gatepass-return-edit"),
+        })
+        if (res.success) setFormNotice(`Return on ${row.gate_passes?.pass_no ?? "gate pass"} corrected.`)
+      }
+      if (!res.success) { setRowEditError(res.error ?? "Could not save the edit."); return }
+      resetSubmissionToken(rowEditTokenRef)
+      setRowEdit(null)
+      await loadData()
+    } finally { setRowEditPending(false) }
+  }
+
+  const handleReturnDelete = async (reasonCode: string, reason: string) => {
+    if (!returnDeleteTarget || returnDeleting) return
+    setReturnDeleting(true)
+    try {
+      const res = await reverseGatePassReturn(returnDeleteTarget.id, `${reasonCode}: ${reason}`)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the return."); return }
+      setFormNotice(`Return on ${returnDeleteTarget.gate_passes?.pass_no ?? "gate pass"} deleted — restock removed and pass status updated.`)
+      setReturnDeleteTarget(null)
+      await loadData()
+    } finally { setReturnDeleting(false) }
   }
 
   const drillPasses = drillFilter === "today"
@@ -579,6 +714,8 @@ export default function GatePassPage() {
                           >
                             Reject
                           </button>
+                          <button type="button" onClick={() => void handleEditDraft(gp)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title="Edit this awaiting-approval pass (no stock has moved yet)">Edit</button>
+                          <button type="button" onClick={() => setDeleteTarget(gp)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer" title="Delete this awaiting-approval pass (no stock has moved yet)">Delete</button>
                         </>
                       )}
                       {gp.status === "posted" ? (
@@ -612,6 +749,9 @@ export default function GatePassPage() {
                           Return
                         </button>
                       )}
+                      {gp.status === "posted" && (
+                        <button type="button" onClick={() => void openPostedEdit(gp)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title="Edit this posted pass — a corrected pass is dispatched and this one reversed">Edit</button>
+                      )}
                       {(gp.status === "posted" || gp.status === "partially_returned") && (
                         <button
                           type="button"
@@ -629,6 +769,31 @@ export default function GatePassPage() {
             </tbody>
           </table>
         </div>
+      </div>
+
+      <div className="expensive-card p-5">
+        <h2 className="text-sm font-bold text-foreground mb-1">Gate Pass Returns ({returns.length})</h2>
+        <p className="text-xs text-muted-foreground mb-4">Every recorded return, newest first. Edit deletes the return and records a corrected one; Delete removes its restock and updates the pass status.</p>
+        <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[720px]">
+          <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Gate pass</th><th className="pb-2">Date</th><th className="pb-2">Product</th><th className="pb-2">Owner</th><th className="pb-2 text-right">Qty (kg)</th><th className="pb-2">Condition / Decision</th><th className="pb-2">Reason</th><th className="pb-2 text-center">Actions</th></tr></thead>
+          <tbody className="divide-y divide-border">
+            {returns.length === 0 && <tr><td colSpan={8} className="py-4"><EmptyState title="No gate pass returns yet" hint="Return part or all of a posted pass with its Return button." /></td></tr>}
+            {returns.map((r: any) => (
+              <tr key={r.id}>
+                <td className="py-2 font-mono font-bold">{r.gate_passes?.pass_no ?? "—"}</td>
+                <td className="py-2 text-muted-foreground">{formatDate(r.date)}</td>
+                <td className="py-2">{products.find((pr) => pr.id === r.product_id)?.name ?? "Not set"}</td>
+                <td className="py-2">{r.party_id ? (owners.find((o) => o.id === r.party_id)?.name ?? "Not set") : "Company"}</td>
+                <td className="py-2 text-right font-bold">{formatWeight(Number(r.qty_kg || 0))}</td>
+                <td className="py-2 text-muted-foreground">{[r.condition, r.restock_decision].filter(Boolean).join(" / ") || "—"}</td>
+                <td className="py-2 text-muted-foreground">{r.reason ?? "—"}</td>
+                <td className="py-2 text-center">
+                  <button type="button" onClick={() => openReturnEdit(r)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+                  <button type="button" onClick={() => setReturnDeleteTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
+                </td>
+              </tr>
+            ))}
+          </tbody></table></div>
       </div>
 
       {/* Gate pass preview: the SAME GatePassPrint document that prints,
@@ -684,8 +849,8 @@ export default function GatePassPage() {
       )}
       <ConfirmDialog
         open={!!deleteTarget}
-        title="Delete this gate pass draft?"
-        description="This draft has not deducted any stock yet. Deleting it removes the entry completely."
+        title="Delete this gate pass?"
+        description="This pass has not deducted any stock yet (draft or awaiting approval). Deleting it removes the entry completely."
         confirmLabel="Delete Draft"
         pending={isDeleting}
         onConfirm={() => void handleDeleteDraft()}
@@ -699,6 +864,19 @@ export default function GatePassPage() {
         onConfirm={handleConfirmReversal}
         onCancel={() => setReversalTarget(null)}
       />
+      <PostedEditDialog
+        open={!!rowEdit}
+        title={rowEdit?.title ?? ""}
+        description={rowEdit?.description ?? ""}
+        fields={rowEdit?.fields ?? []}
+        initial={rowEdit?.initial ?? {}}
+        requireReason={!!rowEdit?.requireReason}
+        pending={rowEditPending}
+        error={rowEditError}
+        onClose={() => setRowEdit(null)}
+        onSave={handleRowEditSave}
+      />
+      <ReversalDialog open={!!returnDeleteTarget} voucherLabel={returnDeleteTarget?.gate_passes?.pass_no ?? ""} note="The returned restock will be taken back out and the pass status updated." pending={returnDeleting} onConfirm={handleReturnDelete} onCancel={() => setReturnDeleteTarget(null)} />
       <GatePassDialog
         open={isModalOpen}
         onClose={() => { setIsModalOpen(false); setEditDraft(null) }}

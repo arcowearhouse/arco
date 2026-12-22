@@ -18,7 +18,11 @@ import {
   getBardanaLedger,
   listCashAccounts,
   reversePartyAdjustment,
+  editPartyAdjustment,
+  listPartyAdjustments,
 } from "@/app/actions/finance"
+import { submissionToken, resetSubmissionToken } from "@/lib/idempotency"
+import { PostedEditDialog, type PostedEditValues } from "@/components/posted-edit-dialog"
 import {
   listGodowns,
   listProducts,
@@ -100,6 +104,11 @@ const StockLedgerRow = React.memo(function StockLedgerRow(props: {
       <td className="py-2 text-right">{formatWeight(inwardQty)}</td>
       <td className="py-2 text-right">{formatWeight(outwardQty)}</td>
       <td className="py-2 text-right font-bold">{formatWeight(balance)}</td>
+      <td className="py-2 text-center">
+        {(type === "gatepass" || type === "gate_pass") && (<Link href="/gatepass" className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on the Gate Pass page">Open</Link>)}
+        {(type === "inward" || type === "incoming_goods") && (<Link href="/inward" className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on the Inward page">Open</Link>)}
+        {(type === "purchase" || type === "purchase_return" || type === "purchase_reversal" || type === "purchase_return_reversal") && (<Link href="/purchases" className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on the Purchases page">Open</Link>)}
+      </td>
     </tr>
   )
 })
@@ -166,6 +175,12 @@ export default function LedgersPage() {
   const [stmtBusy, setStmtBusy] = React.useState(false)
   const [adjDeleteTarget, setAdjDeleteTarget] = React.useState<any | null>(null)
   const [adjDeleting, setAdjDeleting] = React.useState(false)
+  const [adjEditTarget, setAdjEditTarget] = React.useState<any | null>(null)
+  const [adjEditPending, setAdjEditPending] = React.useState(false)
+  const [adjEditError, setAdjEditError] = React.useState("")
+  const adjEditTokenRef = React.useRef<string | null>(null)
+  const [reversedAdjNos, setReversedAdjNos] = React.useState<Set<string>>(new Set())
+  const [notice, setNotice] = React.useState("")
 
   // --- Cash tab (getDaybook, the Daybook page's action) ---
   const [cashAccountId, setCashAccountId] = React.useState("")
@@ -247,11 +262,36 @@ export default function LedgersPage() {
       if (!res.success) {
         setError(res.error ?? "Could not load the statement.")
         setStmt(null)
-      } else setStmt(res.data)
+      } else {
+        setStmt(res.data)
+        const ad = await listPartyAdjustments(stmtPartyId)
+        if (ad.success && Array.isArray(ad.data)) {
+          setReversedAdjNos(new Set((ad.data as any[]).filter((a) => a.reversed).map((a) => a.voucher_no)))
+        }
+      }
     } finally {
       setStmtBusy(false)
     }
   }, [stmtPartyId, stmtKind, from, to])
+
+  const handleEditAdjustment = async (values: PostedEditValues, reason: string) => {
+    if (!adjEditTarget || adjEditPending) return
+    setAdjEditPending(true)
+    setAdjEditError("")
+    try {
+      const res = await editPartyAdjustment({
+        partyId: stmtPartyId, voucherNo: adjEditTarget.voucher_no,
+        amount: Number(values.amount), direction: values.direction as "debit" | "credit",
+        date: values.date || undefined, reason,
+        clientToken: submissionToken(adjEditTokenRef, "adjustment-edit"),
+      })
+      if (!res.success) { setAdjEditError(res.error ?? "Could not save the adjustment edit."); return }
+      resetSubmissionToken(adjEditTokenRef)
+      setNotice(`Adjustment ${adjEditTarget.voucher_no} corrected — new adjustment ${(res.data as any)?.corrected?.voucherNo ?? ""} posted, original reversed.`)
+      setAdjEditTarget(null)
+      await loadParty()
+    } finally { setAdjEditPending(false) }
+  }
 
   const handleDeleteAdjustment = async (reasonCode: string, reason: string) => {
     if (!adjDeleteTarget || adjDeleting) return
@@ -429,6 +469,7 @@ export default function LedgersPage() {
       </div>
 
       <AlertBanner tone="error" message={error} onDismiss={() => setError("")} />
+      <AlertBanner tone="success" message={notice} onDismiss={() => setNotice("")} />
 
       <div className="flex flex-wrap gap-2">
         {TABS.map((t) => (
@@ -547,7 +588,7 @@ export default function LedgersPage() {
                   <th className={thCls}>Date</th><th className={thCls}>Voucher</th><th className={thCls}>Type</th>
                   <th className={thCls}>Godown</th><th className={thCls}>Product</th><th className={thCls}>Lot</th>
                   <th className={`${thCls} text-right`}>Inward</th><th className={`${thCls} text-right`}>Outward</th>
-                  <th className={`${thCls} text-right`}>Balance</th>
+                  <th className={`${thCls} text-right`}>Balance</th><th className={`${thCls} text-center`}>Actions</th>
                 </tr></thead>
                 <tbody className="divide-y divide-border">
                   {stockRows.map((e: any) => (
@@ -707,8 +748,21 @@ export default function LedgersPage() {
                         <td className="py-2 text-right">{formatCurrency(Number(e.credit || 0))}</td>
                         <td className="py-2 text-right font-bold">{formatCurrency(Number(e.running_balance || 0))}</td>
                         <td className="py-2 text-center">
-                          {e.entry_type === "adjustment" && (
+                          {e.entry_type === "adjustment" && reversedAdjNos.has(e.voucher_no) && (
+                            <span className="text-[11px] text-muted-foreground">deleted</span>
+                          )}
+                          {e.entry_type === "adjustment" && !reversedAdjNos.has(e.voucher_no) && (<>
+                            <button type="button" onClick={() => { resetSubmissionToken(adjEditTokenRef); setAdjEditError(""); setAdjEditTarget(e) }} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title="Edit this adjustment — a corrected adjustment is posted and this one reversed">Edit</button>
                             <button type="button" onClick={() => setAdjDeleteTarget(e)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer" title="Delete this adjustment — its balance effect is reversed">Delete</button>
+                          </>)}
+                          {(e.entry_type === "invoice" || e.entry_type === "receipt") && (
+                            <Link href="/billing" className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on the Billing page">Open</Link>
+                          )}
+                          {(e.entry_type === "purchase" || e.entry_type === "purchase_return" || e.entry_type === "payment") && (
+                            <Link href="/purchases" className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on the Purchases page">Open</Link>
+                          )}
+                          {e.entry_type === "expense_credit" && (
+                            <Link href="/daybook" className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on the Daybook page">Open</Link>
                           )}
                         </td>
                       </tr>
@@ -823,11 +877,11 @@ export default function LedgersPage() {
                     <thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold">
                       <th className={thCls}>Date</th><th className={thCls}>Voucher</th><th className={thCls}>Type</th>
                       <th className={thCls}>Account</th><th className={thCls}>Description</th>
-                      <th className={`${thCls} text-right`}>In</th><th className={`${thCls} text-right`}>Out</th><th className={`${thCls} text-right`}>Balance</th>
+                      <th className={`${thCls} text-right`}>In</th><th className={`${thCls} text-right`}>Out</th><th className={`${thCls} text-right`}>Balance</th><th className={`${thCls} text-center`}>Actions</th>
                     </tr></thead>
                     <tbody className="divide-y divide-border">
                       {(daybook.entries ?? []).length === 0 && (
-                        <tr><td colSpan={8} className="py-4 text-muted-foreground">No cash entries in this range.</td></tr>
+                        <tr><td colSpan={9} className="py-4 text-muted-foreground">No cash entries in this range.</td></tr>
                       )}
                       {cashWin.window.map((r: any) => (
                         <tr key={r.id}>
@@ -839,6 +893,11 @@ export default function LedgersPage() {
                           <td className="py-2 text-right">{formatCurrency(Number(r.debit || 0))}</td>
                           <td className="py-2 text-right">{formatCurrency(Number(r.credit || 0))}</td>
                           <td className="py-2 text-right font-bold">{formatCurrency(Number(r.running_balance || 0))}</td>
+                          <td className="py-2 text-center">
+                            {(r.voucher_type === "receipt" || r.voucher_type === "receipt_reversal") && (<Link href="/billing" className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on the Billing page">Open</Link>)}
+                            {(r.voucher_type === "purchase_pay" || r.voucher_type === "payment_reversal") && (<Link href="/purchases" className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on the Purchases page">Open</Link>)}
+                            {(r.voucher_type === "expense" || r.voucher_type === "expense_reversal" || r.voucher_type === "transfer" || r.voucher_type === "transfer_reversal" || r.voucher_type === "expense_pay") && (<Link href="/daybook" className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold" title="Edit or delete this entry on the Daybook page">Open</Link>)}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -1035,7 +1094,28 @@ export default function LedgersPage() {
           )}
         </div>
       )}
-          <ReversalDialog
+      <PostedEditDialog
+        open={!!adjEditTarget}
+        title={`Edit adjustment ${adjEditTarget?.voucher_no ?? ""}`}
+        description="Saving reverses this adjustment and posts a corrected one (new ADJ voucher) — the party balance is reversed and re-posted."
+        fields={[
+          { key: "amount", label: "Amount (PKR)", type: "number", required: true, min: 0 },
+          { key: "direction", label: "Direction", type: "select",
+            options: [{ value: "debit", label: "Debit — party owes more / payable falls" }, { value: "credit", label: "Credit — party owes less / payable rises" }] },
+          { key: "date", label: "Date", type: "date" },
+        ]}
+        initial={adjEditTarget ? {
+          amount: String(Math.abs(Number(adjEditTarget.debit || 0) - Number(adjEditTarget.credit || 0))),
+          direction: Number(adjEditTarget.debit) > 0 ? "debit" : "credit",
+          date: String(adjEditTarget.date ?? "").slice(0, 10),
+        } : {}}
+        requireReason
+        pending={adjEditPending}
+        error={adjEditError}
+        onClose={() => setAdjEditTarget(null)}
+        onSave={handleEditAdjustment}
+      />
+      <ReversalDialog
         open={!!adjDeleteTarget}
         voucherLabel={adjDeleteTarget?.voucher_no ?? ""}
         note="An opposite entry will be posted, so the party balance returns to what it was before this adjustment."

@@ -17,6 +17,7 @@ import {
 import { createOpeningBalance, listOpeningBalances, updateOpeningBalance, deleteOpeningBalance, listCashAccounts } from "@/app/actions/finance"
 import { getSettingsSnapshot } from "@/app/actions/settings"
 import { listGodowns, listProducts, createProduct, createParty } from "@/app/actions/masters"
+import { updateOpeningStock, deleteOpeningStock } from "@/app/actions/inventory"
 import { formatCurrency, formatWeight } from "@/lib/utils"
 import {
   AlertBanner,
@@ -232,6 +233,9 @@ export default function MigrationPage() {
   const [obEditDate, setObEditDate] = React.useState("")
   const [obDeleteTarget, setObDeleteTarget] = React.useState<any | null>(null)
   const [obBusy, setObBusy] = React.useState(false)
+  const importGuard = React.useRef(false)
+  const openingGuard = React.useRef(false)
+  const obGuard = React.useRef(false)
   const [cutoverDate, setCutoverDate] = React.useState<string | null>(null)
   const [importError, setImportError] = React.useState("")
 
@@ -306,9 +310,10 @@ export default function MigrationPage() {
   }
 
   const handleSaveImport = async () => {
-    if (!parsedFile) return
+    if (!parsedFile || importGuard.current) return
     const blocked = mappingBlockedReason()
     if (blocked) return setImportError(blocked)
+    importGuard.current = true
     setImportPending(true)
     setImportError("")
     try {
@@ -363,6 +368,7 @@ export default function MigrationPage() {
       if (ob.success) setOpeningBalances(Array.isArray(ob.data) ? ob.data : [])
     } finally {
       setImportPending(false)
+      importGuard.current = false
     }
   }
 
@@ -372,29 +378,35 @@ export default function MigrationPage() {
   }
 
   const handleEditOpeningBalance = async () => {
-    if (!obEditTarget || obBusy) return
+    if (!obEditTarget || obBusy || obGuard.current) return
     const amount = Number(obEditAmount)
-    if (!Number.isFinite(amount)) { setFormError("Opening amount must be a number."); return }
+    if (!Number.isFinite(amount)) { setFormError(obEditTarget.balance_kind === "stock" ? "Opening quantity must be a number." : "Opening amount must be a number."); return }
+    obGuard.current = true
     setObBusy(true)
     try {
-      const res = await updateOpeningBalance({ id: obEditTarget.id, amount, asOf: obEditDate ? `${obEditDate}T00:00:00.000Z` : undefined })
+      const res = obEditTarget.balance_kind === "stock"
+        ? await updateOpeningStock({ id: obEditTarget.id, quantityKg: amount, asOf: obEditDate || String(obEditTarget.as_of ?? "").slice(0, 10) })
+        : await updateOpeningBalance({ id: obEditTarget.id, amount, asOf: obEditDate ? `${obEditDate}T00:00:00.000Z` : undefined })
       if (!res.success) { setFormError(res.error ?? "Could not update the opening balance."); return }
-      setFormNotice("Opening balance updated — statements now use the new amount.")
+      setFormNotice(obEditTarget.balance_kind === "stock" ? "Opening stock updated — stock balances now use the new quantity." : "Opening balance updated — statements now use the new amount.")
       setObEditTarget(null)
       await reloadOpeningBalances()
-    } finally { setObBusy(false) }
+    } finally { setObBusy(false); obGuard.current = false }
   }
 
   const handleDeleteOpeningBalance = async () => {
-    if (!obDeleteTarget || obBusy) return
+    if (!obDeleteTarget || obBusy || obGuard.current) return
+    obGuard.current = true
     setObBusy(true)
     try {
-      const res = await deleteOpeningBalance(obDeleteTarget.id)
+      const res = obDeleteTarget.balance_kind === "stock"
+        ? await deleteOpeningStock(obDeleteTarget.id)
+        : await deleteOpeningBalance(obDeleteTarget.id)
       if (!res.success) { setFormError(res.error ?? "Could not delete the opening balance."); setObDeleteTarget(null); return }
       setFormNotice("Opening balance deleted — statements no longer include it.")
       setObDeleteTarget(null)
       await reloadOpeningBalances()
-    } finally { setObBusy(false) }
+    } finally { setObBusy(false); obGuard.current = false }
   }
 
   const handleSaveOpeningBalance = (e: React.FormEvent) => {
@@ -416,7 +428,8 @@ export default function MigrationPage() {
   }
 
   const handleConfirmOpening = async () => {
-    if (isPending) return
+    if (isPending || openingGuard.current) return
+    openingGuard.current = true
     setIsPending(true)
     try {
       const godown = godowns.find((g) => g.id === openingGodownId)
@@ -446,6 +459,7 @@ export default function MigrationPage() {
       if (ob.success) setOpeningBalances(Array.isArray(ob.data) ? ob.data : [])
     } finally {
       setIsPending(false)
+      openingGuard.current = false
     }
   }
 
@@ -696,14 +710,10 @@ export default function MigrationPage() {
           <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Kind</th><th className="pb-2">Entity</th><th className="pb-2 text-right">Amount</th><th className="pb-2 text-right">Quantity</th><th className="pb-2">As of</th><th className="pb-2 text-center">Actions</th></tr></thead>
             <tbody className="divide-y divide-border">
               {openingBalances.map((b: any) => (<tr key={b.id}><td className="py-2">{b.balance_kind}</td><td className="py-2 font-mono">{b.entity_key}</td><td className="py-2 text-right">{formatCurrency(Number(b.amount || 0))}</td><td className="py-2 text-right">{formatWeight(Number(b.quantity || 0))}</td><td className="py-2">{b.as_of?.slice(0, 10)}</td><td className="py-2 text-center">
-                {b.balance_kind === "stock" ? (
-                  <span className="text-[10px] text-muted-foreground" title="Stock openings are edited from the Stock page">Stock page</span>
-                ) : (
-                  <span className="flex items-center justify-center gap-1">
-                    <button type="button" onClick={() => { setObEditTarget(b); setObEditAmount(String(b.amount ?? "")); setObEditDate(String(b.as_of ?? "").slice(0, 10)) }} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
-                    <button type="button" onClick={() => setObDeleteTarget(b)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
-                  </span>
-                )}
+                <span className="flex items-center justify-center gap-1">
+                  <button type="button" disabled={obBusy} onClick={() => { setObEditTarget(b); setObEditAmount(String(b.balance_kind === "stock" ? (b.quantity ?? "") : (b.amount ?? ""))); setObEditDate(String(b.as_of ?? "").slice(0, 10)) }} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer disabled:opacity-50">Edit</button>
+                  <button type="button" disabled={obBusy} onClick={() => setObDeleteTarget(b)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer disabled:opacity-50">Delete</button>
+                </span>
               </td></tr>))}
             </tbody></table></div>
           <p className="text-[11px] text-muted-foreground mt-2">These rows are evidence only until report readers honor them. The import tab now saves mapped CSV rows into Masters or opening balances.</p>
@@ -711,7 +721,7 @@ export default function MigrationPage() {
       )}
       <Modal open={!!obEditTarget} onClose={() => setObEditTarget(null)} title="Edit Opening Balance" description="Statements and balances use this opening from now on.">
         <div className="space-y-3">
-          <Field id="ob-amount" label="Amount (PKR)" required>
+          <Field id="ob-amount" label={obEditTarget?.balance_kind === "stock" ? "Quantity (kg)" : "Amount (PKR)"} required>
             <input type="number" value={obEditAmount} onChange={(e) => setObEditAmount(e.target.value)} className={inputClass} />
           </Field>
           <Field id="ob-date" label="As of date">
@@ -726,7 +736,7 @@ export default function MigrationPage() {
       <ConfirmDialog
         open={!!obDeleteTarget}
         title="Delete this opening balance?"
-        description="Statements and balances will no longer include this opening amount."
+        description={obDeleteTarget?.balance_kind === "stock" ? "Stock balances will no longer include this opening quantity. If this stock has already been issued, the delete is refused — use a stock adjustment instead." : "Statements and balances will no longer include this opening amount."}
         confirmLabel="Delete Opening"
         pending={obBusy}
         onConfirm={() => void handleDeleteOpeningBalance()}

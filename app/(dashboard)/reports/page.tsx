@@ -13,6 +13,7 @@ import {
   ArrowUpRight,
 } from "lucide-react"
 import { getPL, listOpeningBalances, saveCogsApproval, getCogsApproval, getStockValuation } from "@/app/actions/finance"
+import { deleteCogsApproval } from "@/app/actions/cogs"
 import { getSettingsSnapshot } from "@/app/actions/settings"
 import { getStockSummary, getStockLedger } from "@/app/actions/inventory"
 import { listParties, listProducts, listGodowns } from "@/app/actions/masters"
@@ -76,9 +77,10 @@ export default function ReportsPage() {
   const [cogsInput, setCogsInput] = React.useState("")
   const [cogsBasisInput, setCogsBasisInput] = React.useState("")
   const [cogsNoteInput, setCogsNoteInput] = React.useState("")
-  const [appliedCogs, setAppliedCogs] = React.useState<{ amount: number; basis: string; note: string; saved: boolean } | null>(null)
+  const [appliedCogs, setAppliedCogs] = React.useState<{ amount: number; basis: string; note: string; saved: boolean; month?: number; year?: number } | null>(null)
   const [cogsUnavailable, setCogsUnavailable] = React.useState(false)
   const [cogsSaving, setCogsSaving] = React.useState(false)
+  const [cogsClearing, setCogsClearing] = React.useState(false)
   // Lookup lists for the stock movement filters.
   const [godowns, setGodowns] = React.useState<any[]>([])
   const [products, setProducts] = React.useState<any[]>([])
@@ -134,7 +136,7 @@ export default function ReportsPage() {
       try {
         const res: any = await getCogsApproval({ month, year })
         if (!cancelled && res?.success && res.data) {
-          setAppliedCogs({ amount: Number(res.data.amount || 0), basis: res.data.basis ?? "", note: res.data.note ?? "", saved: true })
+          setAppliedCogs({ amount: Number(res.data.amount || 0), basis: res.data.basis ?? "", note: res.data.note ?? "", saved: true, month, year })
           setCogsInput(String(res.data.amount ?? "")); setCogsBasisInput(res.data.basis ?? ""); setCogsNoteInput(res.data.note ?? "")
         }
       } catch { /* as before: a failed approval read is ignored */ }
@@ -300,10 +302,37 @@ export default function ReportsPage() {
       const month = Number(effFrom.slice(5, 7)) || 1
       const year = Number(effFrom.slice(0, 4)) || 2026
       const res = await saveCogsApproval({ month, year, ...payload })
-      if (res?.success) { setAppliedCogs({ ...payload, saved: true }); setCogsUnavailable(false) }
+      if (res?.success) { setAppliedCogs({ ...payload, saved: true, month, year }); setCogsUnavailable(false) }
       else setReportError(res?.error ?? "Could not save the COGS approval.")
     } catch (err) { setReportError(err instanceof Error ? err.message : "Could not save the COGS approval.") }
     finally { setCogsSaving(false) }
+  }
+
+  // Clear is a real server delete for a saved approval (it used to
+  // only clear local state, so the approval came back on reload).
+  // A local preview has nothing on the server and clears locally.
+  const handleCogsClear = async () => {
+    if (!appliedCogs || cogsClearing) return
+    if (!appliedCogs.saved) {
+      setAppliedCogs(null); setCogsInput(""); setCogsBasisInput(""); setCogsNoteInput("")
+      return
+    }
+    const month = appliedCogs.month ?? (Number(effFrom.slice(5, 7)) || 1)
+    const year = appliedCogs.year ?? (Number(effFrom.slice(0, 4)) || 2026)
+    if (!window.confirm(`Delete the saved COGS approval for ${month}/${year}? The P&L will show COGS as not yet approved again.`)) return
+    setCogsClearing(true)
+    try {
+      const res = await deleteCogsApproval({ month, year })
+      if (res?.success) {
+        setAppliedCogs(null); setCogsInput(""); setCogsBasisInput(""); setCogsNoteInput("")
+      } else {
+        setReportError(res?.error ?? "Could not delete the COGS approval.")
+      }
+    } catch (err) {
+      setReportError(err instanceof Error ? err.message : "Could not delete the COGS approval.")
+    } finally {
+      setCogsClearing(false)
+    }
   }
 
   const inPeriod = (iso: string) => {
@@ -584,7 +613,7 @@ export default function ReportsPage() {
               <div><label className="block font-medium text-foreground mb-1" htmlFor="cogs-note">Note</label><input id="cogs-note" value={cogsNoteInput} onChange={(e) => setCogsNoteInput(e.target.value)} placeholder="Approver note (optional)" className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground" /></div>
             </div>
             <div className="flex justify-end gap-2">
-              {appliedCogs && (<button type="button" onClick={() => { setAppliedCogs(null); setCogsInput(""); setCogsBasisInput(""); setCogsNoteInput("") }} className="px-4 py-2 rounded-lg bg-muted text-muted-foreground text-xs font-semibold cursor-pointer">Clear COGS</button>)}
+              {appliedCogs && (<button type="button" onClick={handleCogsClear} disabled={cogsClearing} className="px-4 py-2 rounded-lg bg-muted hover:bg-red-500/10 text-red-600 dark:text-red-400 text-xs font-semibold cursor-pointer disabled:opacity-60">{cogsClearing ? "Deleting…" : appliedCogs.saved ? "Delete saved COGS" : "Clear COGS preview"}</button>)}
               <button type="submit" disabled={cogsSaving} className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-60">{cogsSaving ? "Saving…" : "Save COGS approval"}</button>
             </div>
           </form>

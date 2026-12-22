@@ -1,6 +1,6 @@
 "use client"
 
-import { postToken } from "@/lib/idempotency"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 
 import * as React from "react"
 import {
@@ -10,7 +10,7 @@ import {
   Percent,
   Printer,
 } from "lucide-react"
-import { listBatches, getBatch, postBatch, reverseBatch, deleteBatchDraft, listRecipes, createRecipe, createRecipeVersion, getProductionInitData } from "@/app/actions/production"
+import { listBatches, getBatch, postBatch, reverseBatch, deleteBatchDraft, listRecipes, createRecipe, createRecipeVersion, retireRecipe, reactivateRecipe, deleteRecipe, getProductionInitData } from "@/app/actions/production"
 import { getStockSummary } from "@/app/actions/inventory"
 import { listGodowns, listProducts, listMachines, listPackagingTypes, listParties } from "@/app/actions/masters"
 import { BatchSheetPrint } from "@/components/print/batch-sheet-print"
@@ -46,6 +46,11 @@ export default function ProductionPage() {
   const [recipeEffectiveFrom, setRecipeEffectiveFrom] = React.useState("")
   const [recipeItems, setRecipeItems] = React.useState<{ key: number; productId: string; ratioPct: number }[]>([{ key: 1, productId: "", ratioPct: 100 }])
   const [recipePending, setRecipePending] = React.useState(false)
+  const recipeTokenRef = React.useRef<string | null>(null)
+  const recipeGuard = React.useRef(false)
+  const [recipeDeleteTarget, setRecipeDeleteTarget] = React.useState<any | null>(null)
+  const [recipeRetireTarget, setRecipeRetireTarget] = React.useState<any | null>(null)
+  const [recipeActionPending, setRecipeActionPending] = React.useState(false)
 
   // Modal State
   const [isBatchModalOpen, setIsBatchModalOpen] = React.useState(false)
@@ -121,7 +126,7 @@ export default function ProductionPage() {
 
   const handleCreateRecipe = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (recipePending) return
+    if (recipePending || recipeGuard.current) return
     const failRecipe = (field: string, message: string) => {
       setRecipeFieldErr(field)
       setFormError(message)
@@ -143,22 +148,50 @@ export default function ProductionPage() {
       return
     }
     setRecipeFieldErr("")
+    recipeGuard.current = true
     setRecipePending(true)
     try {
       const exists = recipes.find((r) => r.code === recipeCode.trim())
       const payload = items.map((i) => ({ productId: i.productId, ratioPct: Number(i.ratioPct) || 0 }))
       const res = exists
-        ? await createRecipeVersion({ code: recipeCode.trim(), name: recipeName.trim(), outputProductId: recipeOutputId, expectedYieldPct: recipeYield, effectiveFrom: recipeEffectiveFrom || undefined, items: payload })
-        : await createRecipe({ code: recipeCode.trim(), name: recipeName.trim(), outputProductId: recipeOutputId, expectedYieldPct: recipeYield, effectiveFrom: recipeEffectiveFrom || undefined, items: payload })
+        ? await createRecipeVersion({ code: recipeCode.trim(), name: recipeName.trim(), outputProductId: recipeOutputId, expectedYieldPct: recipeYield, effectiveFrom: recipeEffectiveFrom || undefined, items: payload, clientToken: submissionToken(recipeTokenRef, "recipe-version") })
+        : await createRecipe({ code: recipeCode.trim(), name: recipeName.trim(), outputProductId: recipeOutputId, expectedYieldPct: recipeYield, effectiveFrom: recipeEffectiveFrom || undefined, items: payload, clientToken: submissionToken(recipeTokenRef, "recipe-create") })
       if (!res.success) {
         setFormError(res.error ?? "Could not save the recipe.")
         return
       }
+      resetSubmissionToken(recipeTokenRef)
       setFormNotice(exists ? `New version of recipe ${recipeCode.trim()} created.` : `Recipe ${recipeCode.trim()} created.`)
       await loadData()
     } finally {
       setRecipePending(false)
+      recipeGuard.current = false
     }
+  }
+
+  const handleEditRecipe = (r: any) => {
+    setRecipeCode(r.code ?? "")
+    setRecipeName(r.name ?? "")
+    setRecipeOutputId(r.output_product_id ?? "")
+    setRecipeYield(Number(r.expected_yield_pct) || 0)
+    setRecipeEffectiveFrom(String(r.effective_from ?? "").slice(0, 10))
+    const items = Array.isArray(r.recipe_items) && r.recipe_items.length ? r.recipe_items : [{ product_id: "", required_ratio_pct: 100 }]
+    setRecipeItems(items.map((i: any, idx: number) => ({ key: idx + 1, productId: i.product_id ?? "", ratioPct: Number(i.required_ratio_pct) || 0 })))
+    setFormNotice(`Editing recipe ${r.code} v${r.version} — change the form below and save; it becomes a new version, old batches keep v${r.version}.`)
+    setFormError("")
+  }
+
+  const handleRecipeAction = async (kind: "retire" | "delete" | "reactivate", r: any) => {
+    if (recipeActionPending) return
+    setRecipeActionPending(true)
+    try {
+      const res = kind === "retire" ? await retireRecipe(r.id) : kind === "delete" ? await deleteRecipe(r.id) : await reactivateRecipe(r.id)
+      if (!res.success) { setFormError(res.error ?? `Could not ${kind} the recipe.`); return }
+      setFormNotice(kind === "retire" ? `Recipe ${r.code} v${r.version} retired.` : kind === "delete" ? `Recipe ${r.code} v${r.version} deleted.` : `Recipe ${r.code} v${r.version} is active again.`)
+      setRecipeDeleteTarget(null)
+      setRecipeRetireTarget(null)
+      await loadData()
+    } finally { setRecipeActionPending(false) }
   }
 
   // Spec §1.1: reversal never deletes. The batch keeps its row as
@@ -400,6 +433,15 @@ export default function ProductionPage() {
                         </>
                       )}
                       {b.status === "posted" && (
+                        <>
+                        <button
+                          type="button"
+                          onClick={() => void handleEditDraft(b)}
+                          className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer"
+                          title="Edit this posted batch — original is reversed and a corrected batch posted"
+                        >
+                          Edit
+                        </button>
                         <button
                           type="button"
                           onClick={() => setReversalTarget(b)}
@@ -408,6 +450,7 @@ export default function ProductionPage() {
                         >
                           Delete
                         </button>
+                        </>
                       )}
                     </div>
                   </td>
@@ -584,10 +627,25 @@ export default function ProductionPage() {
       <div className="expensive-card p-5">
         <h2 className="text-sm font-bold text-foreground mb-1">Seed Recipes</h2>
         <p className="text-xs text-muted-foreground mb-4">Saving with an existing code creates a new version. Old versions are kept, never overwritten.</p>
-        <div className="overflow-x-auto mb-4"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Code</th><th className="pb-2">Name</th><th className="pb-2">Version</th><th className="pb-2">Expected yield</th></tr></thead>
+        <div className="overflow-x-auto mb-4"><table className="w-full text-left text-xs min-w-[720px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Code</th><th className="pb-2">Name</th><th className="pb-2">Version</th><th className="pb-2">Status</th><th className="pb-2">Expected yield</th><th className="pb-2 text-center">Actions</th></tr></thead>
           <tbody className="divide-y divide-border">
-            {recipes.length === 0 && (<tr><td colSpan={4} className="py-4"><EmptyState title="No recipes yet" hint="A recipe sets the input mix for a batch. Fill in the form below to create the first one." /></td></tr>)}
-            {recipes.map((r: any) => (<tr key={r.id}><td className="py-2 font-mono">{r.code}</td><td className="py-2 font-semibold">{r.name}</td><td className="py-2">{r.version}</td><td className="py-2">{r.expected_yield_pct ?? "—"}%</td></tr>))}
+            {recipes.length === 0 && (<tr><td colSpan={6} className="py-4"><EmptyState title="No recipes yet" hint="A recipe sets the input mix for a batch. Fill in the form below to create the first one." /></td></tr>)}
+            {recipes.map((r: any) => (
+              <tr key={r.id}>
+                <td className="py-2 font-mono">{r.code}</td>
+                <td className="py-2 font-semibold">{r.name}</td>
+                <td className="py-2">{r.version}</td>
+                <td className="py-2 capitalize">{r.status ?? "active"}</td>
+                <td className="py-2">{r.expected_yield_pct ?? "—"}%</td>
+                <td className="py-2 text-center whitespace-nowrap">
+                  <button type="button" onClick={() => handleEditRecipe(r)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title="Edit — saves as a new version">Edit</button>
+                  {r.status !== "retired"
+                    ? <button type="button" disabled={recipeActionPending} onClick={() => setRecipeRetireTarget(r)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer disabled:opacity-50">Retire</button>
+                    : <button type="button" disabled={recipeActionPending} onClick={() => void handleRecipeAction("reactivate", r)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer disabled:opacity-50">Reactivate</button>}
+                  <button type="button" disabled={recipeActionPending} onClick={() => setRecipeDeleteTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer disabled:opacity-50">Delete</button>
+                </td>
+              </tr>
+            ))}
           </tbody></table></div>
         <form onSubmit={handleCreateRecipe} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
           <div><label className="block font-medium text-foreground mb-1" htmlFor="code">Code *</label>{inlineErr("recipe-code", recipeFieldErr)}<input id="code" value={recipeCode} onChange={(e) => setRecipeCode(e.target.value)} className="w-full px-2.5 py-2 rounded-lg bg-background border border-border text-foreground" required /></div>
@@ -631,6 +689,25 @@ export default function ProductionPage() {
         pending={isReversing}
         onConfirm={handleConfirmReversal}
         onCancel={() => setReversalTarget(null)}
+      />
+      <ConfirmDialog
+        open={!!recipeDeleteTarget}
+        title={`Delete recipe ${recipeDeleteTarget?.code ?? ""} v${recipeDeleteTarget?.version ?? ""}?`}
+        description="This permanently deletes this recipe version and its items. If any production batch ran it, the delete is blocked — retire it instead so history keeps its recipe."
+        confirmLabel="Delete recipe"
+        destructive
+        pending={recipeActionPending}
+        onConfirm={() => recipeDeleteTarget && void handleRecipeAction("delete", recipeDeleteTarget)}
+        onCancel={() => setRecipeDeleteTarget(null)}
+      />
+      <ConfirmDialog
+        open={!!recipeRetireTarget}
+        title={`Retire recipe ${recipeRetireTarget?.code ?? ""} v${recipeRetireTarget?.version ?? ""}?`}
+        description="It stops being offered for new batches. Batches that already ran it keep this version, and it can be reactivated later."
+        confirmLabel="Retire recipe"
+        pending={recipeActionPending}
+        onConfirm={() => recipeRetireTarget && void handleRecipeAction("retire", recipeRetireTarget)}
+        onCancel={() => setRecipeRetireTarget(null)}
       />
       <ProductionBatchDialog
         open={isBatchModalOpen}

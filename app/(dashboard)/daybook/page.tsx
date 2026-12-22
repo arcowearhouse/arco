@@ -15,7 +15,7 @@ import {
   CheckCircle2,
   CreditCard,
 } from "lucide-react"
-import { getDaybook, listExpenses, postExpense, reverseExpense, deleteExpenseDraft, listCashAccounts, postTransfer, listCashTransfers, reverseCashTransfer, listExpenseCategories, getDaybookInitData } from "@/app/actions/finance"
+import { getDaybook, listExpenses, postExpense, reverseExpense, deleteExpenseDraft, listCashAccounts, postTransfer, listCashTransfers, reverseCashTransfer, listExpenseCategories, getDaybookInitData, editPostedExpense, editPostedTransfer } from "@/app/actions/finance"
 import { listParties } from "@/app/actions/masters"
 import { ExpenseVoucher } from "@/lib/types/database"
 import { AttachmentLink } from "@/components/attachment-fields"
@@ -30,6 +30,7 @@ import { exportReportToCsv, exportToExcel } from "@/lib/export-utils"
 import { logExport } from "@/app/actions/audit-log"
 import { DaybookExpenseDialog } from "@/components/daybook-expense-dialog"
 import { DaybookExpenseEditDialog } from "@/components/daybook-expense-edit-dialog"
+import { PostedEditDialog, type PostedEditValues } from "@/components/posted-edit-dialog"
 import { ExpenseVoucherPrint } from "@/components/print/expense-voucher-print"
 import { PrintButton } from "@/components/print/print-button"
 import { amountInWordsPKR } from "@/lib/calc/finance"
@@ -44,11 +45,12 @@ const ExpenseRow = React.memo(function ExpenseRow(props: {
   expense: any
   onPost: (row: any) => void
   onEdit: (row: any) => void
+  onEditPosted: (row: any) => void
   onReverse: (row: any) => void
   onDelete: (row: any) => void
 }) {
-  const { expense: e, onPost, onEdit, onReverse, onDelete } = props
-  return (<tr><td className="py-2 font-mono font-bold">{e.expense_no}</td><td className="py-2 text-muted-foreground">{formatDate(e.date)}</td><td className="py-2">{e.category_name}</td><td className="py-2">{e.payee}{(e as any).attachment_url ? (<div><AttachmentLink url={(e as any).attachment_url} note={(e as any).attachment_note} /></div>) : null}</td><td className="py-2 text-muted-foreground">{e.location || "—"}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(e.amount || 0))}</td><td className="py-2 text-center">{e.status}{e.settlement ? ` (${e.settlement})` : ""}{e.status === "draft" && (<><button type="button" onClick={() => onPost(e)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button><button type="button" onClick={() => onEdit(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button><button type="button" onClick={() => onDelete(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button></>)} {e.status === "posted" && (<button type="button" onClick={() => onReverse(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}</td></tr>)
+  const { expense: e, onPost, onEdit, onEditPosted, onReverse, onDelete } = props
+  return (<tr><td className="py-2 font-mono font-bold">{e.expense_no}</td><td className="py-2 text-muted-foreground">{formatDate(e.date)}</td><td className="py-2">{e.category_name}</td><td className="py-2">{e.payee}{(e as any).attachment_url ? (<div><AttachmentLink url={(e as any).attachment_url} note={(e as any).attachment_note} /></div>) : null}</td><td className="py-2 text-muted-foreground">{e.location || "—"}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(e.amount || 0))}</td><td className="py-2 text-center">{e.status}{e.settlement ? ` (${e.settlement})` : ""}{e.status === "draft" && (<><button type="button" onClick={() => onPost(e)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button><button type="button" onClick={() => onEdit(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button><button type="button" onClick={() => onDelete(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button></>)} {e.status === "posted" && (<button type="button" onClick={() => onEditPosted(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>)}{e.status === "posted" && (<button type="button" onClick={() => onReverse(e)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}</td></tr>)
 })
 
 export default function DaybookPage() {
@@ -77,6 +79,10 @@ export default function DaybookPage() {
   const [exportPending, setExportPending] = React.useState(false)
   const [expReversing, setExpReversing] = React.useState(false)
   const [editTarget, setEditTarget] = React.useState<any | null>(null)
+  const [rowEdit, setRowEdit] = React.useState<any | null>(null)
+  const [rowEditPending, setRowEditPending] = React.useState(false)
+  const [rowEditError, setRowEditError] = React.useState("")
+  const rowEditTokenRef = React.useRef<string | null>(null)
 
   // Expense Modal
   const [isExpenseModalOpen, setIsExpenseModalOpen] = React.useState(false)
@@ -235,6 +241,102 @@ export default function DaybookPage() {
       setTrReverseTarget(null)
       await loadData()
     } finally { setTrReversing(false) }
+  }
+
+  const openRowEdit = (cfg: any) => {
+    resetSubmissionToken(rowEditTokenRef)
+    setRowEditError("")
+    setRowEdit(cfg)
+  }
+
+  const openPostedExpenseEdit = (e: any) => {
+    openRowEdit({
+      kind: "expense", row: e,
+      title: `Edit expense ${e.expense_no}`,
+      description: "Saving creates a corrected expense and reverses this one with your reason — cash / vendor payable effects are reversed and re-posted. A daily-wage link is carried to the corrected expense.",
+      requireReason: true,
+      fields: [
+        { key: "categoryName", label: "Category", type: "select", required: true,
+          options: expenseCategories.length
+            ? expenseCategories.map((c: any) => ({ value: c.name, label: c.name }))
+            : [{ value: e.category_name ?? "", label: e.category_name ?? "" }] },
+        { key: "payee", label: "Payee", required: true },
+        { key: "amount", label: "Amount (PKR)", type: "number", required: true, min: 0 },
+        { key: "settlement", label: "Settlement", type: "select",
+          options: [{ value: "paid", label: "Paid now (cash out)" }, { value: "credit", label: "Credit (owed to vendor)" }] },
+        { key: "paymentMethod", label: "Payment method", type: "select",
+          options: [{ value: "cash", label: "Cash" }, { value: "bank", label: "Bank" }] },
+        { key: "cashAccountId", label: "Cash account", type: "select",
+          options: [{ value: "", label: "No account (credit only)" }, ...cashAccounts.map((a: any) => ({ value: a.id, label: `${a.code} — ${a.name} (${a.account_kind})` }))] },
+        { key: "vendorId", label: "Vendor (credit expenses)", type: "select",
+          options: [{ value: "", label: "No vendor" }, ...vendors.map((v: any) => ({ value: v.id, label: v.name }))] },
+        { key: "location", label: "Location" },
+        { key: "description", label: "Description" },
+      ],
+      initial: {
+        categoryName: e.category_name ?? "", payee: e.payee ?? "",
+        amount: String(e.amount ?? ""), settlement: e.settlement ?? "paid",
+        paymentMethod: e.payment_method ?? "cash", cashAccountId: e.cash_account_id ?? "",
+        vendorId: e.vendor_id ?? "", location: e.location ?? "",
+        description: e.description ?? "",
+      },
+    })
+  }
+
+  const openTransferEdit = (t: any) => {
+    openRowEdit({
+      kind: "transfer", row: t,
+      title: `Edit transfer ${t.transfer_no}`,
+      description: "Saving reverses this transfer and posts a corrected one with your reason — both account balances are restored and re-moved.",
+      requireReason: true,
+      fields: [
+        { key: "fromAccountId", label: "From account", type: "select", required: true,
+          options: cashAccounts.map((a: any) => ({ value: a.id, label: `${a.code} — ${a.name} (${a.account_kind})` })) },
+        { key: "toAccountId", label: "To account", type: "select", required: true,
+          options: cashAccounts.map((a: any) => ({ value: a.id, label: `${a.code} — ${a.name} (${a.account_kind})` })) },
+        { key: "amount", label: "Amount (PKR)", type: "number", required: true, min: 0 },
+        { key: "referenceNo", label: "Reference" },
+      ],
+      initial: {
+        fromAccountId: t.from_account_id ?? "", toAccountId: t.to_account_id ?? "",
+        amount: String(t.amount ?? ""), referenceNo: t.reference_no ?? "",
+      },
+    })
+  }
+
+  const handleRowEditSave = async (values: PostedEditValues, reason: string) => {
+    if (!rowEdit || rowEditPending) return
+    setRowEditPending(true)
+    setRowEditError("")
+    try {
+      const row = rowEdit.row
+      let res: { success: boolean; data?: any; error?: string }
+      if (rowEdit.kind === "expense") {
+        const cat = expenseCategories.find((c: any) => c.name === values.categoryName)
+        res = await editPostedExpense(row.id, {
+          categoryName: values.categoryName, categoryId: cat?.id ?? row.category_id ?? null,
+          payee: values.payee, vendorId: values.vendorId || null,
+          amount: Number(values.amount),
+          settlement: values.settlement as "paid" | "credit",
+          cashAccountId: values.cashAccountId || null,
+          paymentMethod: values.paymentMethod as "cash" | "bank",
+          location: values.location || undefined, description: values.description || undefined,
+          reason, clientToken: submissionToken(rowEditTokenRef, "expense-edit"),
+        })
+        if (res.success) setFormNotice(`Expense ${row.expense_no} corrected — new expense ${res.data?.corrected?.expense_no ?? ""} posted, original reversed.`)
+      } else {
+        res = await editPostedTransfer(row.id, {
+          fromAccountId: values.fromAccountId, toAccountId: values.toAccountId,
+          amount: Number(values.amount), referenceNo: values.referenceNo || undefined,
+          reason, clientToken: submissionToken(rowEditTokenRef, "transfer-edit"),
+        })
+        if (res.success) setFormNotice(`Transfer ${row.transfer_no} corrected — new transfer ${res.data?.corrected?.transfer_no ?? ""} posted, original reversed.`)
+      }
+      if (!res.success) { setRowEditError(res.error ?? "Could not save the edit."); return }
+      resetSubmissionToken(rowEditTokenRef)
+      setRowEdit(null)
+      await loadData()
+    } finally { setRowEditPending(false) }
   }
 
   const handleExpensesExport = async (format: "csv" | "xlsx") => {
@@ -410,7 +512,7 @@ export default function DaybookPage() {
         <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Transfer</th><th className="pb-2">Date</th><th className="pb-2">From</th><th className="pb-2">To</th><th className="pb-2 text-right">Amount</th><th className="pb-2 text-center">Status / Actions</th></tr></thead>
           <tbody className="divide-y divide-border">
             {transfers.length === 0 && <tr><td colSpan={6} className="py-4"><EmptyState title="No cash transfers in this range" hint="Post a transfer above and it will appear here." /></td></tr>}
-            {transfers.map((t: any) => (<tr key={t.id}><td className="py-2 font-mono font-bold">{t.transfer_no}</td><td className="py-2 text-muted-foreground">{formatDate(t.date)}</td><td className="py-2">{t.from_account_name}</td><td className="py-2">{t.to_account_name}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(t.amount || 0))}</td><td className="py-2 text-center">{t.reversed ? "Deleted (reversed)" : "Posted"}{!t.reversed && (<button type="button" onClick={() => setTrReverseTarget(t)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}</td></tr>))}
+            {transfers.map((t: any) => (<tr key={t.id}><td className="py-2 font-mono font-bold">{t.transfer_no}</td><td className="py-2 text-muted-foreground">{formatDate(t.date)}</td><td className="py-2">{t.from_account_name}</td><td className="py-2">{t.to_account_name}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(t.amount || 0))}</td><td className="py-2 text-center">{t.reversed ? "Deleted (reversed)" : "Posted"}{!t.reversed && (<button type="button" onClick={() => openTransferEdit(t)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>)}{!t.reversed && (<button type="button" onClick={() => setTrReverseTarget(t)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}</td></tr>))}
           </tbody></table></div>
       </div>
       <div className="expensive-card p-5">
@@ -420,7 +522,7 @@ export default function DaybookPage() {
         <div className="overflow-x-auto"><table className="w-full text-left text-xs min-w-[640px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Expense</th><th className="pb-2">Date</th><th className="pb-2">Category</th><th className="pb-2">Payee</th><th className="pb-2">Location</th><th className="pb-2 text-right">Amount</th><th className="pb-2 text-center">Status / Actions</th></tr></thead>
           <tbody className="divide-y divide-border">
             {expenses.length === 0 && <tr><td colSpan={7} className="py-4"><EmptyState title="No expenses in this range" hint="An expense records money spent running the godown — fuel, repairs, wages. Record one with New Expense; posted expenses appear here and reduce cash." actionLabel="Record Expense" onAction={() => setIsExpenseModalOpen(true)} /></td></tr>}
-            {expenses.map((e: any) => (<ExpenseRow key={e.id} expense={e} onPost={handlePostExpenseDraft} onEdit={setEditTarget} onReverse={setExpReverseTarget} onDelete={setExpDeleteTarget} />))}
+            {expenses.map((e: any) => (<ExpenseRow key={e.id} expense={e} onPost={handlePostExpenseDraft} onEdit={setEditTarget} onEditPosted={openPostedExpenseEdit} onReverse={setExpReverseTarget} onDelete={setExpDeleteTarget} />))}
           </tbody></table>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span>Showing {expenses.length === 0 ? 0 : (expensePage - 1) * expensePageSize + 1}–{(expensePage - 1) * expensePageSize + expenses.length} of {totalExpenses} expenses</span>
@@ -471,6 +573,18 @@ export default function DaybookPage() {
       )}
       <ReversalDialog open={!!expReverseTarget} voucherLabel={expReverseTarget?.expense_no ?? ""} pending={expReversing} onConfirm={handleExpenseReverse} onCancel={() => setExpReverseTarget(null)} />
       <ConfirmDialog open={!!expDeleteTarget} title="Delete this expense draft?" description="This draft has not reduced any cash yet. Deleting it removes the entry completely." confirmLabel="Delete Draft" pending={expDeleting} onConfirm={() => void handleExpenseDelete()} onCancel={() => setExpDeleteTarget(null)} />
+      <PostedEditDialog
+        open={!!rowEdit}
+        title={rowEdit?.title ?? ""}
+        description={rowEdit?.description ?? ""}
+        fields={rowEdit?.fields ?? []}
+        initial={rowEdit?.initial ?? {}}
+        requireReason={!!rowEdit?.requireReason}
+        pending={rowEditPending}
+        error={rowEditError}
+        onClose={() => setRowEdit(null)}
+        onSave={handleRowEditSave}
+      />
       <ReversalDialog open={!!trReverseTarget} voucherLabel={trReverseTarget?.transfer_no ?? ""} pending={trReversing} onConfirm={handleTransferReverse} onCancel={() => setTrReverseTarget(null)} />
     </div>
   )

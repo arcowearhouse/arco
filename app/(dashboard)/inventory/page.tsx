@@ -1,6 +1,6 @@
 "use client"
 
-import { postToken } from "@/lib/idempotency"
+import { postToken, submissionToken, resetSubmissionToken } from "@/lib/idempotency"
 
 import * as React from "react"
 import {
@@ -159,6 +159,12 @@ export default function InventoryPage() {
   // tracks which one is open.
   const [isTransferModalOpen, setIsTransferModalOpen] = React.useState(false)
   const [isAdjustmentOpen, setIsAdjustmentOpen] = React.useState(false)
+  const [editTransferTarget, setEditTransferTarget] = React.useState<any | null>(null)
+  const [editAdjustmentTarget, setEditAdjustmentTarget] = React.useState<any | null>(null)
+  const openingGuard = React.useRef(false)
+  const countGuard = React.useRef(false)
+  const openingTokenRef = React.useRef<string | null>(null)
+  const countTokenRef = React.useRef<string | null>(null)
   // Add Opening Stock dialog (manual form only — no file import).
   // Owns its own form state like the transfer/adjustment dialogs; the
   // page only tracks whether it is open.
@@ -383,7 +389,7 @@ export default function InventoryPage() {
 
   const handleOpeningSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (openingPending) return
+    if (openingPending || openingGuard.current) return
     // Validate ALL rows first, so a bad row never leaves earlier rows
     // half-submitted: every error names its row number.
     for (let i = 0; i < openingRows.length; i++) {
@@ -403,6 +409,7 @@ export default function InventoryPage() {
       if (first !== undefined) return setOpeningError(`Row ${i + 1}: same godown, product and owner as row ${first + 1} — one opening per pool, remove the duplicate row.`)
       seenPools.set(pool, i)
     }
+    openingGuard.current = true
     setOpeningPending(true)
     try {
       // One existing createOpeningStock call per row, in order. A
@@ -417,6 +424,7 @@ export default function InventoryPage() {
           partyId: row.owner || undefined,
           quantityKg: Number(row.qty),
           asOf: row.date,
+          clientToken: `${submissionToken(openingTokenRef, "opening-stock")}-${i}`,
         })
         if (!res.success) {
           setOpeningRows(openingRows.slice(i))
@@ -435,10 +443,12 @@ export default function InventoryPage() {
           ? "1 opening stock added. It now appears in the stock summary."
           : `${count} opening stocks added. They now appear in the stock summary.`,
       )
+      resetSubmissionToken(openingTokenRef)
       setIsOpeningOpen(false)
       await loadData()
     } finally {
       setOpeningPending(false)
+      openingGuard.current = false
     }
   }
 
@@ -476,7 +486,7 @@ export default function InventoryPage() {
   const countKey = (r: any) => `${r.godown_id}|${r.product_id}|${r.party_id ?? ""}`
   const handleCountSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (countPending) return
+    if (countPending || countGuard.current) return
     if (!countGodown) return setTransferError("Select a godown for the count.")
     if (!countReason.trim()) return setTransferError("A count reason is required.")
     if (!countApprover.trim()) return setTransferError("An approver is required for count adjustments.")
@@ -489,6 +499,7 @@ export default function InventoryPage() {
       setTransferNotice("Count matches system stock — no adjustments created.")
       return
     }
+    countGuard.current = true
     setCountPending(true)
     try {
       const failures: string[] = []
@@ -497,6 +508,7 @@ export default function InventoryPage() {
         const adj = await createAdjustment({
           godownId: v.row.godown_id, productId: v.row.product_id, quantityBeforeKg: v.systemQty, quantityAfterKg: v.countedQty,
           reason: countReason.trim(), approver: countApprover.trim(), partyId: v.row.party_id || undefined,
+          clientToken: `${submissionToken(countTokenRef, "count-adjustment")}-${v.row.godown_id}-${v.row.product_id}-${v.row.party_id ?? "company"}`,
         })
         if (!adj.success || !(adj.data as any)?.id) { failures.push(`${v.row.product_name}: ${adj.error ?? "could not create adjustment"}`); continue }
         const posted = await postAdjustment((adj.data as any).id, postToken("adjustment:post", (adj.data as any).id))
@@ -505,9 +517,11 @@ export default function InventoryPage() {
       }
       if (failures.length) setTransferError(`Count adjustments: ${created} posted, ${failures.length} failed — ${failures.join("; ")}`)
       else setTransferNotice(`Count posted: ${created} adjustment${created === 1 ? "" : "s"} for variances in ${godowns.find((g) => g.id === countGodown)?.name ?? "the godown"}.`)
+      resetSubmissionToken(countTokenRef)
       await loadData()
     } finally {
       setCountPending(false)
+      countGuard.current = false
     }
   }
 
@@ -645,7 +659,7 @@ export default function InventoryPage() {
 
           <button
             type="button"
-            onClick={() => setIsTransferModalOpen(true)}
+            onClick={() => { setEditTransferTarget(null); setIsTransferModalOpen(true) }}
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <ArrowRightLeft className="h-4 w-4" />
@@ -653,7 +667,7 @@ export default function InventoryPage() {
           </button>
           <button
             type="button"
-            onClick={() => setIsAdjustmentOpen(true)}
+            onClick={() => { setEditAdjustmentTarget(null); setIsAdjustmentOpen(true) }}
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-card hover:bg-muted text-foreground border border-border text-xs font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <span>Correct stock</span>
@@ -942,6 +956,9 @@ export default function InventoryPage() {
                     <td className="py-3 text-right font-bold text-foreground">{formatWeight(t.quantity)}</td>
                     <td className="py-3 text-center">{t.status === "draft" ? "Draft" : t.status === "reversed" ? "Reversed" : "Posted"}</td>
                     <td className="py-3 text-center">
+                      {(t.status === "posted" || t.status === "draft") && (
+                        <button type="button" onClick={() => { setEditTransferTarget(t); setIsTransferModalOpen(true) }} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title={t.status === "posted" ? "Edit — original is reversed and a corrected transfer posted" : "Edit draft"}>Edit</button>
+                      )}
                       {t.status === "posted" && (
                         <button type="button" onClick={() => setRevTransfer(t)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
                       )}
@@ -1003,6 +1020,9 @@ export default function InventoryPage() {
                     <td className="py-3 text-right font-bold text-foreground">{a.quantity_before} kg → {a.quantity_after} kg</td>
                     <td className="py-3 text-center">{a.status === "draft" ? "Draft" : a.status === "reversed" ? "Reversed" : "Posted"}</td>
                     <td className="py-3 text-center">
+                      {(a.status === "posted" || a.status === "draft") && (
+                        <button type="button" onClick={() => { setEditAdjustmentTarget(a); setIsAdjustmentOpen(true) }} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer" title={a.status === "posted" ? "Edit — original is reversed and a corrected adjustment posted" : "Edit draft"}>Edit</button>
+                      )}
                       {a.status === "posted" && (
                         <button type="button" onClick={() => setRevAdjustment(a)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>
                       )}
@@ -1162,21 +1182,23 @@ export default function InventoryPage() {
 
       <InventoryTransferDialog
         open={isTransferModalOpen}
-        onClose={() => setIsTransferModalOpen(false)}
+        onClose={() => { setIsTransferModalOpen(false); setEditTransferTarget(null) }}
         godowns={godowns}
         products={products}
         parties={parties}
         summary={rawSummary}
-        onPosted={(notice) => { setTransferNotice(notice); void loadData() }}
+        editTarget={editTransferTarget}
+        onPosted={(notice) => { setTransferNotice(notice); setEditTransferTarget(null); void loadData(); void loadTransfersPage(transferPage) }}
       />
       <InventoryAdjustmentDialog
         open={isAdjustmentOpen}
-        onClose={() => setIsAdjustmentOpen(false)}
+        onClose={() => { setIsAdjustmentOpen(false); setEditAdjustmentTarget(null) }}
         godowns={godowns}
         products={products}
         parties={parties}
         summary={rawSummary}
-        onPosted={(notice) => { setTransferNotice(notice); void loadData() }}
+        editTarget={editAdjustmentTarget}
+        onPosted={(notice) => { setTransferNotice(notice); setEditAdjustmentTarget(null); void loadData(); void loadAdjustmentsPage(adjustmentPage) }}
       />
       <Modal
         open={isOpeningOpen}

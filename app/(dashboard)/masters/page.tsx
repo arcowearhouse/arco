@@ -11,9 +11,9 @@ import {
   Tag,
   ListChecks,
 } from "lucide-react"
-import { listProducts, listGodowns, listMachines, listPackagingTypes, createProduct, deactivateProduct, reactivateProduct, deleteProduct, deactivateGodown, reactivateGodown, deactivateMachine, reactivateMachine, deactivatePackagingType, reactivatePackagingType } from "@/app/actions/masters"
+import { listProducts, listGodowns, listMachines, listPackagingTypes, createProduct, deactivateProduct, reactivateProduct, deleteProduct, deactivateGodown, reactivateGodown, deleteGodown, deactivateMachine, reactivateMachine, deleteMachine, deactivatePackagingType, reactivatePackagingType, deletePackagingType, deleteExpenseCategory, deleteCashAccount } from "@/app/actions/masters"
 import { listExpenseCategories, deactivateExpenseCategory, reactivateExpenseCategory, listCashAccounts, deactivateCashAccount, reactivateCashAccount } from "@/app/actions/finance"
-import { listProcessingTypes, deactivateProcessingType, reactivateProcessingType } from "@/app/actions/processing-types"
+import { listProcessingTypes, deactivateProcessingType, reactivateProcessingType, deleteProcessingType } from "@/app/actions/processing-types"
 import { getStockLedger } from "@/app/actions/inventory"
 import { Product, Godown, Machine, PackagingType } from "@/lib/types/database"
 import { formatCurrency, formatWeight } from "@/lib/utils"
@@ -64,6 +64,10 @@ export default function MastersPage() {
   const [expenseForm, setExpenseForm] = React.useState<ExpenseCategoryRow | "new" | null>(null)
   const [cashForm, setCashForm] = React.useState<CashAccountRow | "new" | null>(null)
   const [processingFormOpen, setProcessingFormOpen] = React.useState(false)
+  const [processingEdit, setProcessingEdit] = React.useState<ProcessingTypeRow | null>(null)
+  const [deleteMasterTarget, setDeleteMasterTarget] = React.useState<{ kind: string; id: string; name: string } | null>(null)
+  const [deleteMasterPending, setDeleteMasterPending] = React.useState(false)
+  const deleteMasterGuard = React.useRef(false)
   const [deactPending, setDeactPending] = React.useState(false)
   const productGuard = React.useRef(false)
 
@@ -141,7 +145,7 @@ export default function MastersPage() {
         setFormError(res.error ?? "Could not deactivate.")
         return
       }
-      setFormNotice(`"${deactTarget.name}" deactivated — never deleted; history is kept.`)
+      setFormNotice(`"${deactTarget.name}" deactivated — hidden from new entries; history is kept.`)
       setDeactTarget(null)
       await loadData()
     } finally { setDeactPending(false) }
@@ -190,6 +194,29 @@ export default function MastersPage() {
     } finally { setDeleteProductPending(false); deleteProductGuard.current = false }
   }
 
+  const handleDeleteMaster = async () => {
+    if (!deleteMasterTarget || deleteMasterPending || deleteMasterGuard.current) return
+    deleteMasterGuard.current = true
+    setDeleteMasterPending(true)
+    setFormError(""); setFormNotice("")
+    try {
+      let res: any
+      if (deleteMasterTarget.kind === "godown") res = await deleteGodown(deleteMasterTarget.id)
+      else if (deleteMasterTarget.kind === "machine") res = await deleteMachine(deleteMasterTarget.id)
+      else if (deleteMasterTarget.kind === "packaging") res = await deletePackagingType(deleteMasterTarget.id)
+      else if (deleteMasterTarget.kind === "expense-category") res = await deleteExpenseCategory(deleteMasterTarget.id)
+      else if (deleteMasterTarget.kind === "cash-account") res = await deleteCashAccount(deleteMasterTarget.id)
+      else res = await deleteProcessingType(deleteMasterTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete."); setDeleteMasterTarget(null); return }
+      setFormNotice(`"${deleteMasterTarget.name}" deleted.`)
+      setDeleteMasterTarget(null)
+      await loadData()
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Could not delete.")
+      setDeleteMasterTarget(null)
+    } finally { setDeleteMasterPending(false); deleteMasterGuard.current = false }
+  }
+
   const handleReactivateOther = async (kind: string, row: any) => {
     let res: any
     if (kind === "godown") res = await reactivateGodown(row.id)
@@ -229,11 +256,13 @@ export default function MastersPage() {
     else if (kind === "packaging") setPackagingForm(row)
     else if (kind === "expense-category") setExpenseForm(row)
     else if (kind === "cash-account") setCashForm(row)
+    else if (kind === "processing-type") { setProcessingEdit(row); setProcessingFormOpen(true) }
   }
   const rowActions = (kind: string, row: any, name: string) => (
     <>
-      {kind !== "processing-type" && (<button type="button" onClick={() => openRowEdit(kind, row)} className="px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>)}
-      {row.is_active !== false ? (<button type="button" onClick={() => setDeactTarget({ kind, id: row.id, name })} className="px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Deactivate</button>) : (<button type="button" onClick={() => handleReactivateOther(kind, row)} className="px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Reactivate</button>)}
+      <button type="button" onClick={() => openRowEdit(kind, row)} className="px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>
+      {row.is_active !== false ? (<button type="button" onClick={() => setDeactTarget({ kind, id: row.id, name })} className="px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Deactivate</button>) : (<button type="button" onClick={() => handleReactivateOther(kind, row)} className="px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Reactivate</button>)}
+      <button type="button" disabled={deleteMasterPending} onClick={() => setDeleteMasterTarget({ kind, id: row.id, name })} className="px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer disabled:opacity-50">Delete</button>
     </>
   )
   const headerAddButton = (label: string, onClick: () => void) => (
@@ -265,7 +294,7 @@ export default function MastersPage() {
         {activeTab === "packaging" && headerAddButton("Add packaging type", () => setPackagingForm("new"))}
         {activeTab === "expense-categories" && headerAddButton("Add expense category", () => setExpenseForm("new"))}
         {activeTab === "cash-accounts" && headerAddButton("Add cash account", () => setCashForm("new"))}
-        {activeTab === "processing-types" && headerAddButton("Add processing type", () => setProcessingFormOpen(true))}
+        {activeTab === "processing-types" && headerAddButton("Add processing type", () => { setProcessingEdit(null); setProcessingFormOpen(true) })}
       </div>
 
       {/* Tabs */}
@@ -488,9 +517,9 @@ export default function MastersPage() {
       {/* Tab: Processing types */}
       {activeTab === "processing-types" && (
         <div className="expensive-card p-5">
-          <p className="text-xs text-muted-foreground mb-4">When this list is empty, processing type stays a free-text field. Deactivation never deletes a type.</p>
+          <p className="text-xs text-muted-foreground mb-4">When this list is empty, processing type stays a free-text field. Delete is blocked while machines, jobs or packing entries still use the name.</p>
           <div className="text-xs">
-            {processingTypes.length === 0 && <EmptyState title="No processing types yet" hint="Add your first processing type." actionLabel="Add processing type" onAction={() => setProcessingFormOpen(true)} />}
+            {processingTypes.length === 0 && <EmptyState title="No processing types yet" hint="Add your first processing type." actionLabel="Add processing type" onAction={() => { setProcessingEdit(null); setProcessingFormOpen(true) }} />}
             {processingTypes.map((pt: any) => (
               <div key={pt.id} className="flex items-center justify-between py-2 border-b border-border">
                 <span className="font-semibold">{pt.name} {pt.is_active === false ? <span className="text-muted-foreground">— Inactive</span> : ""}</span>
@@ -539,6 +568,16 @@ export default function MastersPage() {
         onConfirm={handleDeleteProduct}
         onCancel={() => setDeleteProductTarget(null)}
       />
+      <ConfirmDialog
+        open={!!deleteMasterTarget}
+        title={`Delete "${deleteMasterTarget?.name ?? ""}"?`}
+        description="This permanently deletes the record and its opening rows. If any entries use it, the delete is blocked and those entries are named — delete them first, then retry. Deactivate instead to keep history."
+        confirmLabel="Delete"
+        pending={deleteMasterPending}
+        destructive
+        onConfirm={handleDeleteMaster}
+        onCancel={() => setDeleteMasterTarget(null)}
+      />
       <GodownFormDialog
         open={godownForm !== null}
         godown={godownForm === "new" ? null : godownForm}
@@ -584,7 +623,8 @@ export default function MastersPage() {
       <ProcessingTypeFormDialog
         open={processingFormOpen}
         processingTypes={processingTypes}
-        onClose={() => setProcessingFormOpen(false)}
+        processingType={processingEdit}
+        onClose={() => { setProcessingFormOpen(false); setProcessingEdit(null) }}
         onSaved={(notice) => { setFormNotice(notice); void loadData() }}
       />
     </div>

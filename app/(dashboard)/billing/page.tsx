@@ -13,9 +13,9 @@ import {
   CreditCard,
   TrendingUp,
 } from "lucide-react"
-import { listReceipts, listInvoices, postReceipt, reverseReceipt, deleteReceiptDraft, createInvoice, postInvoice, reverseInvoice, deleteInvoiceDraft, updateInvoiceDraft, listCashAccounts, getBillingInitData } from "@/app/actions/finance"
+import { listReceipts, listInvoices, postReceipt, reverseReceipt, deleteReceiptDraft, createInvoice, postInvoice, reverseInvoice, deleteInvoiceDraft, updateInvoiceDraft, listCashAccounts, getBillingInitData, editPostedInvoice, editPostedReceipt, updateReceiptDraft, getInvoice } from "@/app/actions/finance"
 import { amountInWordsPKR, customerBalanceNetOfAdvances } from "@/lib/calc/finance"
-import { listParties, createParty } from "@/app/actions/masters"
+import { listParties, createParty, updateParty, deleteParty } from "@/app/actions/masters"
 import { InvoicePrint } from "@/components/print/invoice-print"
 import { InlineAdd, PARTY_FIELDS } from "@/components/print/inline-add"
 import { ReceiptVoucherPrint } from "@/components/print/receipt-voucher-print"
@@ -31,6 +31,7 @@ import {
   getUrlFilter,
 } from "@/components/erp-ui"
 import { BillingReceiptDialog } from "@/components/billing-receipt-dialog"
+import { PostedEditDialog, type PostedEditValues } from "@/components/posted-edit-dialog"
 import { BillingSkeleton } from "@/components/route-skeletons"
 
 export default function BillingPage() {
@@ -68,6 +69,14 @@ export default function BillingPage() {
   const [receiptDeleteTarget, setReceiptDeleteTarget] = React.useState<any | null>(null)
   const [draftDeleting, setDraftDeleting] = React.useState(false)
   const [invReversing, setInvReversing] = React.useState(false)
+  // Row Edit (draft in place / posted = corrected entry + original
+  // reversed) and customer Edit/Delete.
+  const [rowEdit, setRowEdit] = React.useState<any | null>(null)
+  const [rowEditPending, setRowEditPending] = React.useState(false)
+  const [rowEditError, setRowEditError] = React.useState("")
+  const rowEditTokenRef = React.useRef<string | null>(null)
+  const [customerDeleteTarget, setCustomerDeleteTarget] = React.useState<any | null>(null)
+  const [customerDeleting, setCustomerDeleting] = React.useState(false)
 
   const hasLoadedRef = React.useRef(false)
   const loadData = React.useCallback(async () => {
@@ -329,6 +338,141 @@ export default function BillingPage() {
     } finally { setInvReversing(false) }
   }
 
+  const openRowEdit = (cfg: any) => {
+    resetSubmissionToken(rowEditTokenRef)
+    setRowEditError("")
+    setRowEdit(cfg)
+  }
+
+  const openReceiptEdit = (r: any) => {
+    const posted = r.status === "posted"
+    openRowEdit({
+      kind: "receipt", row: r,
+      title: `Edit receipt ${r.receipt_no}`,
+      description: posted
+        ? "Saving creates a corrected receipt and reverses this one with your reason — cash and the customer balance are reversed and re-posted. Allocations to invoices are kept (trimmed from the last if the amount is smaller)."
+        : "Draft receipt — saving updates it in place; nothing has been collected yet.",
+      requireReason: posted,
+      fields: [
+        { key: "amount", label: "Amount (PKR)", type: "number", required: true, min: 0 },
+        { key: "cashAccountId", label: "Cash account", type: "select", required: true,
+          options: cashAccounts.map((a: any) => ({ value: a.id, label: `${a.code} — ${a.name} (${a.account_kind})` })) },
+        { key: "referenceNo", label: "Reference" },
+        { key: "purpose", label: "Purpose" },
+      ],
+      initial: {
+        amount: String(r.amount ?? ""), cashAccountId: r.cash_account_id ?? "",
+        referenceNo: r.reference_no ?? "", purpose: r.purpose ?? "",
+      },
+    })
+  }
+
+  const openInvoiceEdit = async (row: any) => {
+    const res = await getInvoice(row.id)
+    if (!res.success) { setFormError(res.error ?? "Could not load the invoice for editing."); return }
+    const full: any = res.data
+    const lines = (full.invoice_lines ?? []) as any[]
+    const first = lines[0] ?? {}
+    openRowEdit({
+      kind: "invoice", row: full,
+      title: `Edit invoice ${full.invoice_no}`,
+      description: "Saving creates a corrected invoice and reverses this one with your reason — the customer balance is reversed and re-posted. Blocked while receipts are allocated to this invoice.",
+      requireReason: true,
+      fields: [
+        { key: "customerId", label: "Customer", type: "select", required: true,
+          options: customers.map((c) => ({ value: c.id, label: c.name })) },
+        { key: "description", label: "Description", required: true,
+          hint: lines.length > 1 ? `This invoice has ${lines.length} lines; the corrected invoice will carry the single line below.` : undefined },
+        { key: "quantity", label: "Quantity", type: "number", required: true, min: 0 },
+        { key: "unitPrice", label: "Unit price (PKR)", type: "number", required: true, min: 0 },
+      ],
+      initial: {
+        customerId: full.customer_id ?? "",
+        description: lines.length === 1 ? (first.description ?? "") : (full.notes ?? first.description ?? "Invoice"),
+        quantity: lines.length === 1 ? String(first.quantity ?? 1) : "1",
+        unitPrice: lines.length === 1 ? String(first.unit_price ?? 0) : String(full.total_amount ?? 0),
+      },
+    })
+  }
+
+  const openCustomerEdit = (c: Party) => {
+    openRowEdit({
+      kind: "customer", row: c,
+      title: `Edit customer ${c.name}`,
+      description: "Updates the customer record, including its opening balance.",
+      requireReason: false,
+      fields: [
+        { key: "name", label: "Name", required: true },
+        { key: "phone", label: "Phone" },
+        { key: "address", label: "Address" },
+        { key: "opening", label: "Opening balance (PKR)", type: "number", min: 0 },
+        { key: "balanceType", label: "Balance type", type: "select",
+          options: [{ value: "receivable", label: "Receivable (they owe us)" }, { value: "payable", label: "Payable (we owe them)" }] },
+      ],
+      initial: {
+        name: c.name ?? "", phone: c.phone ?? "", address: c.address ?? "",
+        opening: String(c.opening_balance ?? 0), balanceType: c.balance_type ?? "receivable",
+      },
+    })
+  }
+
+  const handleRowEditSave = async (values: PostedEditValues, reason: string) => {
+    if (!rowEdit || rowEditPending) return
+    setRowEditPending(true)
+    setRowEditError("")
+    try {
+      const row = rowEdit.row
+      let res: { success: boolean; data?: any; error?: string }
+      if (rowEdit.kind === "receipt") {
+        const acct = cashAccounts.find((a: any) => a.id === values.cashAccountId)
+        if (!acct) { setRowEditError("Select a cash account."); return }
+        const common = {
+          amount: Number(values.amount), cashAccountId: values.cashAccountId,
+          account: acct.account_kind as "cash" | "bank" | "online",
+          referenceNo: values.referenceNo || undefined, purpose: values.purpose || undefined,
+        }
+        res = row.status === "posted"
+          ? await editPostedReceipt(row.id, { ...common, reason, clientToken: submissionToken(rowEditTokenRef, "receipt-edit") })
+          : await updateReceiptDraft(row.id, {
+              ...common, customerId: row.customer_id, paymentMethod: row.payment_method,
+              allocations: (row.invoice_allocations ?? []).map((a: any) => ({ invoiceId: a.invoice_id, amount: Number(a.amount) || 0 })),
+            })
+        if (res.success) setFormNotice(row.status === "posted"
+          ? `Receipt ${row.receipt_no} corrected — new receipt ${res.data?.corrected?.receipt_no ?? ""} posted, original reversed.`
+          : `Receipt draft ${row.receipt_no} updated.`)
+      } else if (rowEdit.kind === "invoice") {
+        res = await editPostedInvoice(row.id, {
+          customerId: values.customerId, reason,
+          clientToken: submissionToken(rowEditTokenRef, "invoice-edit"),
+          lines: [{ description: values.description, quantity: Number(values.quantity), unitPrice: Number(values.unitPrice) }],
+        })
+        if (res.success) setFormNotice(`Invoice ${row.invoice_no} corrected — new invoice ${res.data?.corrected?.invoice_no ?? ""} posted, original reversed.`)
+      } else {
+        res = await updateParty(row.id, {
+          name: values.name, phone: values.phone, address: values.address,
+          opening_balance: Number(values.opening) || 0, balance_type: values.balanceType,
+        })
+        if (res.success) setFormNotice(`Customer ${values.name} updated.`)
+      }
+      if (!res.success) { setRowEditError(res.error ?? "Could not save the edit."); return }
+      resetSubmissionToken(rowEditTokenRef)
+      setRowEdit(null)
+      await loadData()
+    } finally { setRowEditPending(false) }
+  }
+
+  const handleCustomerDelete = async () => {
+    if (!customerDeleteTarget || customerDeleting) return
+    setCustomerDeleting(true)
+    try {
+      const res = await deleteParty(customerDeleteTarget.id)
+      if (!res.success) { setFormError(res.error ?? "Could not delete the customer."); setCustomerDeleteTarget(null); return }
+      setFormNotice(`Customer ${customerDeleteTarget.name} deleted.`)
+      setCustomerDeleteTarget(null)
+      await loadData()
+    } finally { setCustomerDeleting(false) }
+  }
+
   const visibleCustomers = drillFilter === "receivable"
     ? customers.filter((c) => custBalance(c) > 0)
     : customers
@@ -419,6 +563,8 @@ export default function BillingPage() {
                         >
                           Collect Cash
                         </button>
+                        <button type="button" onClick={() => openCustomerEdit(c)} className="ml-2 px-2.5 py-1 rounded-md hover:bg-muted font-semibold text-[11px] cursor-pointer">Edit</button>
+                        <button type="button" onClick={() => setCustomerDeleteTarget(c)} className="ml-2 px-2.5 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 font-semibold text-[11px] cursor-pointer">Delete</button>
                       </td>
                     </tr>
                   )
@@ -449,6 +595,7 @@ export default function BillingPage() {
                 </div>
                 <div className="flex gap-2 pt-1">
                   <button type="button" onClick={() => setPrintReceipt(r)} className="px-2 py-1 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print voucher</button>
+                  {((r as any).status === "draft" || (r as any).status === "posted") && (<button type="button" onClick={() => openReceiptEdit(r)} className="px-2 py-1 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>)}
                   {(r as any).status === "draft" && (<button type="button" onClick={() => handlePostReceiptDraft(r)} className="px-2 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button>)}
                   {(r as any).status === "draft" && (<button type="button" onClick={() => setReceiptDeleteTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}
                   {(r as any).status === "posted" && (<button type="button" onClick={() => setReceiptReverseTarget(r)} className="px-2 py-1 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}
@@ -502,7 +649,7 @@ export default function BillingPage() {
         <div className="overflow-x-auto mb-4"><table className="w-full text-left text-xs min-w-[720px]"><thead><tr className="border-b border-border text-muted-foreground uppercase text-[10px] font-bold"><th className="pb-2">Invoice</th><th className="pb-2">Date</th><th className="pb-2">Customer</th><th className="pb-2 text-right">Total</th><th className="pb-2 text-right">Paid</th><th className="pb-2 text-right">Balance</th><th className="pb-2 text-center">Status / Actions</th></tr></thead>
           <tbody className="divide-y divide-border">
             {invoices.length === 0 && <tr><td colSpan={7} className="py-4"><EmptyState title="No invoices yet" hint="An invoice bills a customer for work done. Create one in the form below — it posts as revenue, and receipts collect it." actionLabel="Create invoice" onAction={() => document.getElementById("customer")?.focus()} /></td></tr>}
-            {invoices.map((i) => (<tr key={i.id}><td className="py-2 font-mono font-bold">{i.invoice_no}</td><td className="py-2 text-muted-foreground">{formatDate(i.date)}</td><td className="py-2">{customers.find((c) => c.id === i.customer_id)?.name ?? "Not set"}</td><td className="py-2 text-right">{formatCurrency(Number(i.total_amount || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(i.paid_amount || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(i.balance_amount ?? Number(i.total_amount || 0) - Number(i.paid_amount || 0)))}</td><td className="py-2 text-center">{i.status}{i.status === "draft" && (<button type="button" onClick={() => handlePostInvoiceDraft(i)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button>)}{i.status === "draft" && (<button type="button" onClick={() => handleEditInvoiceDraft(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>)}{i.status === "draft" && (<button type="button" onClick={() => setInvDeleteTarget(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}<button type="button" onClick={() => setPrintInvoice(i)} className="ml-2 px-2 py-0.5 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print</button>{i.status === "posted" && (<button type="button" onClick={() => setInvReverseTarget(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}</td></tr>))}
+            {invoices.map((i) => (<tr key={i.id}><td className="py-2 font-mono font-bold">{i.invoice_no}</td><td className="py-2 text-muted-foreground">{formatDate(i.date)}</td><td className="py-2">{customers.find((c) => c.id === i.customer_id)?.name ?? "Not set"}</td><td className="py-2 text-right">{formatCurrency(Number(i.total_amount || 0))}</td><td className="py-2 text-right">{formatCurrency(Number(i.paid_amount || 0))}</td><td className="py-2 text-right font-bold">{formatCurrency(Number(i.balance_amount ?? Number(i.total_amount || 0) - Number(i.paid_amount || 0)))}</td><td className="py-2 text-center">{i.status}{i.status === "draft" && (<button type="button" onClick={() => handlePostInvoiceDraft(i)} className="ml-2 px-2 py-0.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold cursor-pointer">Post</button>)}{i.status === "draft" && (<button type="button" onClick={() => handleEditInvoiceDraft(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>)}{i.status === "draft" && (<button type="button" onClick={() => setInvDeleteTarget(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}<button type="button" onClick={() => setPrintInvoice(i)} className="ml-2 px-2 py-0.5 rounded-md bg-card hover:bg-muted border border-border text-[11px] font-semibold cursor-pointer">Print</button>{i.status === "posted" && (<button type="button" onClick={() => void openInvoiceEdit(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-muted text-[11px] font-semibold cursor-pointer">Edit</button>)}{i.status === "posted" && (<button type="button" onClick={() => setInvReverseTarget(i)} className="ml-2 px-2 py-0.5 rounded-md hover:bg-red-500/10 text-red-600 dark:text-red-400 text-[11px] font-semibold cursor-pointer">Delete</button>)}</td></tr>))}
           </tbody></table>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span>Showing {invoices.length === 0 ? 0 : (invoicePage - 1) * pageSize + 1}–{(invoicePage - 1) * pageSize + invoices.length} of {totalInvoices} invoices</span>
@@ -574,6 +721,19 @@ export default function BillingPage() {
       <ConfirmDialog open={!!receiptDeleteTarget} title="Delete this receipt draft?" description="This draft has not collected any cash yet. Deleting it removes the entry completely." confirmLabel="Delete Draft" pending={draftDeleting} onConfirm={() => void handleDeleteReceiptDraft()} onCancel={() => setReceiptDeleteTarget(null)} />
       <ReversalDialog open={!!receiptReverseTarget} voucherLabel={receiptReverseTarget?.receipt_no ?? ""} pending={receiptReversing} onConfirm={handleReceiptReverse} onCancel={() => setReceiptReverseTarget(null)} />
       <ReversalDialog open={!!invReverseTarget} voucherLabel={invReverseTarget?.invoice_no ?? ""} pending={invReversing} onConfirm={handleInvoiceReverse} onCancel={() => setInvReverseTarget(null)} />
+      <PostedEditDialog
+        open={!!rowEdit}
+        title={rowEdit?.title ?? ""}
+        description={rowEdit?.description ?? ""}
+        fields={rowEdit?.fields ?? []}
+        initial={rowEdit?.initial ?? {}}
+        requireReason={!!rowEdit?.requireReason}
+        pending={rowEditPending}
+        error={rowEditError}
+        onClose={() => setRowEdit(null)}
+        onSave={handleRowEditSave}
+      />
+      <ConfirmDialog open={!!customerDeleteTarget} title={`Delete customer ${customerDeleteTarget?.name ?? ""}?`} description="This permanently deletes the customer. If invoices, receipts or ledger entries use this customer, the delete is blocked and those entries are named — delete them first, then retry." confirmLabel="Delete customer" pending={customerDeleting} onConfirm={() => void handleCustomerDelete()} onCancel={() => setCustomerDeleteTarget(null)} />
     </div>
   )
 }
